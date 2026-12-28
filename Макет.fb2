@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook xmlns:l="http://www.w3.org/1999/xlink" xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info><genre>prose</genre><author><nickname>Автор</nickname></author><book-title>У реки</book-title><lang>ru</lang></title-info>
+    <document-info><author><nickname>Автор</nickname></author><date>2026</date><id>demo-river-01</id><version>1.0</version></document-info>
+  </description>
+  <body>
+    <section id="river">
+      <title><p>У реки</p></title>
+      <subtitle>На рассвете</subtitle>
+      <p>Берег <a l:href="#river">реки</a> был <strong>совсем <emphasis>пуст</emphasis></strong>.</p>
+      <p>С пристани уже убрали сходни, когда я увидел на берегу знакомый велосипед.</p>
+      <p>На руле висела записка. Я развернул её и прочитал всего два слова.</p>
+      <cite><p><emphasis>Возвращайся завтра.</emphasis></p><text-author>Лодочник</text-author></cite>
+      <table>
+        <tr><th>Пристань</th><th>Утро</th><th>Вечер</th></tr>
+        <tr><td>Луговая</td><td><strong>08:20</strong></td><td>19:00</td></tr>
+        <tr><td>Заречье</td><td>09:10</td><td>19:50</td></tr>
+      </table>
+    </section>
+  </body>
+</FictionBook>
+

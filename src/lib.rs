@@ -1,0 +1,826 @@
+pub mod check;
+use eframe::egui::TextBuffer;
+use roxmltree::Node;
+use std::ops::Range;
+const NS: &str = "http://www.gribuser.ru/xml/fictionbook/2.0";
+pub const STYLES: [&str; 6] = ["strong", "emphasis", "strikethrough", "sup", "sub", "code"];
+
+#[derive(Clone, Default, Debug)]
+pub struct Mark {
+    pub span: Range<usize>,
+    pub tag: String,
+    pub open: String,
+    close: String,
+}
+#[derive(Clone, Default, Debug)]
+pub struct Rich {
+    pub text: String,
+    pub marks: Vec<Mark>,
+    pub changed: bool,
+    pub open: String,
+    pub close: String,
+    pub prefix: String,
+    pub pending: Vec<Mark>,
+}
+fn wrap(n: Node, xml: &str) -> (String, String) {
+    let raw = &xml[n.range()];
+    let name = raw[1..]
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()
+        .unwrap();
+    if let Some(s) = raw.strip_suffix("/>") {
+        return (format!("{s}>"), format!("</{name}>"));
+    }
+    let end = raw.rfind("</").unwrap_or(raw.len());
+    let start = n
+        .first_child()
+        .map_or(end, |c| c.range().start - n.range().start);
+    (raw[..start].to_owned(), raw[end..].to_owned())
+}
+fn prefix(open: &str) -> String {
+    let name = open
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('<');
+    name.split_once(':')
+        .map_or(String::new(), |(ns, _)| format!("{ns}:"))
+}
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+impl Rich {
+    fn read(n: Node, xml: &str) -> Self {
+        let (open, close) = wrap(n, xml);
+        let mut r = Self {
+            prefix: prefix(&open),
+            open,
+            close,
+            ..Default::default()
+        };
+        r.walk(n, xml);
+        r
+    }
+    fn walk(&mut self, n: Node, xml: &str) {
+        for c in n.children() {
+            let start = self.text.len();
+            if c.is_text() {
+                self.text.push_str(c.text().unwrap_or(""));
+                continue;
+            }
+            let i = self.marks.len();
+            let (open, close) = if !c.is_element() || !c.has_children() {
+                (xml[c.range()].into(), String::new())
+            } else {
+                wrap(c, xml)
+            };
+            self.marks.push(Mark {
+                span: start..start,
+                tag: c.tag_name().name().into(),
+                open,
+                close,
+            });
+            self.walk(c, xml);
+            self.marks[i].span.end = self.text.len();
+        }
+    }
+    pub fn format(&mut self, range: Range<usize>, tag: &str) {
+        if range.is_empty() || range.end > self.text.len() {
+            return;
+        }
+        let remove = self
+            .marks
+            .iter()
+            .any(|m| m.tag == tag && m.span.start <= range.start && m.span.end >= range.end);
+        let mut marks = vec![];
+        for m in self.marks.drain(..) {
+            if (m.tag == tag || tag == "clear" && STYLES.contains(&m.tag.as_str()))
+                && !m.span.is_empty()
+                && m.span.start < range.end
+                && range.start < m.span.end
+            {
+                if m.span.start < range.start {
+                    marks.push(Mark {
+                        span: m.span.start..range.start,
+                        ..m.clone()
+                    });
+                }
+                if range.end < m.span.end {
+                    marks.push(Mark {
+                        span: range.end..m.span.end,
+                        ..m
+                    });
+                }
+            } else {
+                marks.push(m)
+            }
+        }
+        if !remove && tag != "clear" {
+            let q = format!("{}{tag}", self.prefix);
+            marks.push(Mark {
+                span: range,
+                tag: tag.into(),
+                open: format!("<{q}>"),
+                close: format!("</{q}>"),
+            });
+        }
+        self.marks = marks;
+        self.changed = true;
+    }
+    pub fn cuts(&self) -> Vec<usize> {
+        let mut cuts = vec![0, self.text.len()];
+        for m in &self.marks {
+            cuts.extend([m.span.start, m.span.end]);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts
+    }
+    pub fn xml(&self) -> String {
+        let mut s = self.open.clone();
+        let mut stack: Vec<usize> = vec![];
+        let cuts = self.cuts();
+        for (j, &pos) in cuts.iter().enumerate() {
+            let next: Vec<_> = self
+                .marks
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.span.contains(&pos))
+                .map(|(i, _)| i)
+                .collect();
+            let same = stack.iter().zip(&next).take_while(|(a, b)| a == b).count();
+            for &i in stack[same..].iter().rev() {
+                s.push_str(&self.marks[i].close);
+            }
+            for m in self
+                .marks
+                .iter()
+                .filter(|m| m.span.is_empty() && m.close.is_empty() && m.span.start == pos)
+            {
+                s.push_str(&m.open);
+                s.push_str(&m.close);
+            }
+            for &i in &next[same..] {
+                s.push_str(&self.marks[i].open);
+            }
+            stack = next;
+            if let Some(&end) = cuts.get(j + 1) {
+                s.push_str(&esc(&self.text[pos..end]));
+            }
+        }
+        s + &self.close
+    }
+    pub fn rename(&mut self, name: &str) {
+        let end = self
+            .open
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap();
+        let q = format!("{}{name}", self.prefix);
+        self.open.replace_range(1..end, &q);
+        self.close = format!("</{q}>");
+        self.changed = true;
+    }
+}
+impl TextBuffer for Rich {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+    fn insert_text(&mut self, s: &str, at: usize) -> usize {
+        let p = self.byte_index_from_char_index(at);
+        for m in self.pending.drain(..) {
+            if m.span.start == p {
+                self.marks.push(m);
+            }
+        }
+        for m in &mut self.marks {
+            if m.span.start > p || m.span.is_empty() && m.close.is_empty() && m.span.start == p {
+                m.span.start += s.len();
+            }
+            if m.span.end >= p {
+                m.span.end += s.len();
+            }
+        }
+        self.text.insert_str(p, s);
+        self.changed = true;
+        s.chars().count()
+    }
+    fn delete_char_range(&mut self, r: Range<usize>) {
+        let a = self.byte_index_from_char_index(r.start);
+        let b = self.byte_index_from_char_index(r.end);
+        let shift = |v: usize| v - (v.clamp(a, b) - a);
+        self.pending.clear();
+        self.marks.retain_mut(|m| {
+            let empty = m.span.is_empty();
+            m.span = shift(m.span.start)..shift(m.span.end);
+            if !empty && m.span.is_empty() {
+                self.pending.push(m.clone());
+            }
+            empty || !m.span.is_empty()
+        });
+        self.text.replace_range(a..b, "");
+        self.changed = true;
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Block {
+    pub range: Range<usize>,
+    pub rich: Rich,
+    pub heading: bool,
+    pub depth: usize,
+    pub sections: Vec<usize>,
+    pub kind: String,
+    pub table: Option<Table>,
+    pub parent: String,
+    pub images: Vec<String>,
+}
+#[derive(Clone, Default)]
+pub struct Table {
+    pub open: String,
+    pub close: String,
+    pub rows: Vec<Row>,
+    pub changed: bool,
+}
+#[derive(Clone, Default)]
+pub struct Row {
+    pub open: String,
+    pub close: String,
+    pub cells: Vec<Rich>,
+}
+impl Table {
+    pub fn xml(&self) -> String {
+        let mut s = self.open.clone();
+        for row in &self.rows {
+            s.push_str("\n  ");
+            s.push_str(&row.open);
+            for c in &row.cells {
+                s.push_str("\n    ");
+                s.push_str(&c.xml());
+            }
+            s.push_str("\n  ");
+            s.push_str(&row.close);
+        }
+        s + "\n" + &self.close
+    }
+    pub fn blank(&self, tag: &str) -> Rich {
+        let p = prefix(&self.open);
+        Rich {
+            open: format!("<{p}{tag}>"),
+            close: format!("</{p}{tag}>"),
+            prefix: p,
+            ..Default::default()
+        }
+    }
+    pub fn row(&self, n: usize) -> Row {
+        let r = self.blank("tr");
+        Row {
+            open: r.open,
+            close: r.close,
+            cells: vec![self.blank("td"); n],
+        }
+    }
+    pub fn rectangular(&self) -> bool {
+        self.rows.iter().all(|r| {
+            r.cells.len() == self.rows[0].cells.len()
+                && r.cells
+                    .iter()
+                    .all(|c| !c.open.contains("colspan") && !c.open.contains("rowspan"))
+        })
+    }
+}
+pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    if !root.has_tag_name((NS, "FictionBook"))
+        || !root.children().any(|n| n.has_tag_name((NS, "body")))
+    {
+        return Err("Нужен документ FB2 с разделом body".into());
+    }
+    let mut list = vec![];
+    let mut until = 0;
+    for n in root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().namespace() == Some(NS))
+    {
+        let tag = n.tag_name().name();
+        if n.range().start < until
+            || !matches!(
+                tag,
+                "p" | "subtitle" | "v" | "text-author" | "table" | "empty-line" | "image"
+            )
+            || !n.ancestors().any(|a| a.has_tag_name((NS, "body")))
+        {
+            continue;
+        }
+        until = n.range().end;
+        let parent = n.parent_element().unwrap().tag_name().name();
+        let depth = n
+            .ancestors()
+            .filter(|a| a.has_tag_name((NS, "section")))
+            .count();
+        let heading = parent == "title";
+        let kind = match tag {
+            "subtitle" => "Подзаголовок",
+            "v" => "Стих",
+            "text-author" => "Автор",
+            "table" => "Таблица",
+            "empty-line" => "Интервал",
+            "image" => "Рисунок",
+            _ if heading && depth > 0 => "Заголовок секции",
+            _ if heading => "Заголовок",
+            _ if n.ancestors().any(|a| a.has_tag_name((NS, "cite"))) => "Цитата",
+            _ if n.ancestors().any(|a| a.has_tag_name((NS, "epigraph"))) => "Эпиграф",
+            _ => "Текст",
+        };
+        let mut b = Block {
+            images: n
+                .descendants()
+                .filter(|v| v.has_tag_name("image"))
+                .filter_map(|v| {
+                    v.attribute(("http://www.w3.org/1999/xlink", "href"))
+                        .map(str::to_owned)
+                })
+                .collect(),
+            range: n.range(),
+            depth,
+            sections: n
+                .ancestors()
+                .filter(|a| a.has_tag_name((NS, "section")))
+                .map(|a| a.id().get() as usize)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            heading,
+            kind: kind.into(),
+            parent: parent.into(),
+            ..Default::default()
+        };
+        if tag == "table" {
+            let (open, close) = wrap(n, xml);
+            let mut t = Table {
+                open,
+                close,
+                ..Default::default()
+            };
+            for tr in n.children().filter(|v| v.has_tag_name((NS, "tr"))) {
+                let (open, close) = wrap(tr, xml);
+                let cells = tr
+                    .children()
+                    .filter(|v| v.is_element())
+                    .map(|v| Rich::read(v, xml))
+                    .collect();
+                t.rows.push(Row { open, close, cells });
+            }
+            b.table = Some(t);
+        } else {
+            b.rich = Rich::read(n, xml);
+        }
+        list.push(b);
+    }
+    Ok(list)
+}
+
+pub fn sync(xml: &mut String, blocks: &mut [Block]) {
+    if !blocks
+        .iter()
+        .any(|b| b.rich.changed || b.table.as_ref().is_some_and(|t| t.changed))
+    {
+        return;
+    }
+    let mut s = String::with_capacity(xml.len());
+    let mut last = 0;
+    for b in blocks {
+        s.push_str(&xml[last..b.range.start]);
+        let start = s.len();
+        if let Some(t) = b.table.as_mut().filter(|t| t.changed) {
+            s.push_str(&t.xml());
+            t.changed = false;
+        } else if b.rich.changed {
+            s.push_str(&b.rich.xml());
+            b.rich.changed = false;
+        } else {
+            s.push_str(&xml[b.range.clone()]);
+        }
+        last = b.range.end;
+        b.range = start..s.len();
+    }
+    s.push_str(&xml[last..]);
+    *xml = s;
+}
+
+impl Rich {
+    pub fn id_value(&self) -> Option<String> {
+        self.attr("id")
+            .and_then(|r| self.open[r].split(['\'', '"']).nth(1).map(str::to_owned))
+    }
+    fn attr(&self, key: &str) -> Option<Range<usize>> {
+        let bytes = self.open.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+                i += 1;
+            }
+            let found = &self.open[name..i] == key;
+            if start == 0 {
+                continue;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'=') {
+                break;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let q = *bytes.get(i)?;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            i += 1;
+            if found {
+                return Some(start..i);
+            }
+        }
+        None
+    }
+    pub fn span(&self, key: &str) -> usize {
+        self.attr(key)
+            .and_then(|r| {
+                self.open[r]
+                    .split(['\'', '"'])
+                    .nth(1)?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(1)
+            .clamp(1, 256)
+    }
+    pub fn set(&mut self, key: &str, val: &str) {
+        if let Some(range) = self.attr(key) {
+            self.open.replace_range(range, "");
+        }
+        if !val.is_empty() {
+            self.open
+                .insert_str(self.open.len() - 1, &format!(" {key}=\"{val}\""));
+        }
+    }
+    pub fn join(&mut self, other: Rich) {
+        if !self.text.is_empty() && !other.text.is_empty() {
+            self.text.push(' ');
+        }
+        let start = self.text.len();
+        self.text.push_str(&other.text);
+        self.marks.extend(other.marks.into_iter().map(|mut m| {
+            m.span.start += start;
+            m.span.end += start;
+            m
+        }));
+    }
+}
+impl Table {
+    pub fn positions(&self) -> Vec<Vec<usize>> {
+        let mut occupied = vec![];
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(y, row)| {
+                let mut x = 0;
+                row.cells
+                    .iter()
+                    .map(|c| {
+                        while occupied.get(x).is_some_and(|&e| e > y) {
+                            x += 1;
+                        }
+                        let pos = x;
+                        x += c.span("colspan");
+                        if occupied.len() < x {
+                            occupied.resize(x, 0);
+                        }
+                        occupied[pos..x].fill(y + c.span("rowspan"));
+                        pos
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+    pub fn action(&mut self, y: usize, x: usize, cmd: &str) -> Result<(), String> {
+        let Some(c) = self.rows.get(y).and_then(|r| r.cells.get(x)) else {
+            return Err("Выберите ячейку".into());
+        };
+        let pos = self.positions();
+        let left = pos[y][x];
+        let w = c.span("colspan");
+        let h = c.span("rowspan");
+        let blank = self.blank("td");
+        let cols = self.rows[y].cells.len();
+        let bad = "У соседней ячейки другой размер или есть ID";
+        match cmd {
+            "Шапка" => {
+                let name = if c.close.ends_with("th>") { "td" } else { "th" };
+                self.rows[y].cells[x].rename(name);
+            }
+            "Слева" | "Справа" | "По центру" => self.rows[y].cells[x].set(
+                "align",
+                match cmd {
+                    "Слева" => "left",
+                    "Справа" => "right",
+                    _ => "center",
+                },
+            ),
+            "Разделить" => {
+                if y + h > self.rows.len() || w * h > 4096 {
+                    return Err("Проверьте размер ячейки".into());
+                }
+                let c = &mut self.rows[y].cells[x];
+                c.set("colspan", "");
+                c.set("rowspan", "");
+                for j in 0..h {
+                    let at = pos[y + j].partition_point(|&p| p <= left);
+                    for _ in (if j == 0 { 1 } else { 0 })..w {
+                        self.rows[y + j].cells.insert(at, blank.clone());
+                    }
+                }
+            }
+            "Вправо" if x + 1 < cols => {
+                let right = &self.rows[y].cells[x + 1];
+                let width = w + right.span("colspan");
+                if pos[y][x + 1] != left + w
+                    || right.attr("id").is_some()
+                    || h != right.span("rowspan")
+                    || width > 256
+                {
+                    return Err(bad.into());
+                }
+                let right = self.rows[y].cells.remove(x + 1);
+                let c = &mut self.rows[y].cells[x];
+                c.join(right);
+                c.set("colspan", &width.to_string());
+            }
+            "Вниз" if y + h < self.rows.len() && self.rows[y + h].cells.len() > 1 => {
+                let j = pos[y + h].iter().position(|&n| n == left).ok_or(bad)?;
+                let lower = &self.rows[y + h].cells[j];
+                let height = h + lower.span("rowspan");
+                if lower.attr("id").is_some() || w != lower.span("colspan") || height > 256 {
+                    return Err(bad.into());
+                }
+                let lower = self.rows[y + h].cells.remove(j);
+                let c = &mut self.rows[y].cells[x];
+                c.join(lower);
+                c.set("rowspan", &height.to_string());
+            }
+            _ if !self.rectangular() => {
+                return Err(
+                    "Перед изменением числа строк или столбцов разделите объединённые ячейки"
+                        .into(),
+                )
+            }
+            "Строка выше" => self.rows.insert(y, self.row(cols)),
+            "Столбец слева" => {
+                for row in &mut self.rows {
+                    row.cells.insert(x, blank.clone());
+                }
+            }
+            "+ Строка" => self.rows.insert(y + 1, self.row(cols)),
+            "+ Столбец" => {
+                for row in &mut self.rows {
+                    row.cells.insert(x + 1, blank.clone());
+                }
+            }
+            "− Строка" if self.rows.len() > 1 => {
+                self.rows.remove(y);
+            }
+            "− Столбец" if cols > 1 => {
+                for row in &mut self.rows {
+                    row.cells.remove(x);
+                }
+            }
+            _ => return Err("Операция недоступна на этой границе таблицы".into()),
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn preserve() {
+    let mut xml = include_str!("../Макет.fb2").to_string();
+    let original = xml.clone();
+    let mut blocks = parse(&xml).unwrap();
+    sync(&mut xml, &mut blocks);
+    assert_eq!(xml, original);
+    let b = blocks
+        .iter_mut()
+        .find(|b| b.rich.text.starts_with("Берег"))
+        .unwrap();
+    let r = &mut b.rich;
+    let a = r.text.find("реки").unwrap();
+    r.format(0..a + 4, "strong");
+    r.insert_text(" & < >", 0);
+    sync(&mut xml, &mut blocks);
+    assert!(xml.contains("&amp; &lt; &gt;"));
+    assert!(xml.contains("l:href=\"#river\""));
+    check::validate(&xml).unwrap();
+    let mut blocks = parse(&xml).unwrap();
+    let t = blocks.iter_mut().find_map(|b| b.table.as_mut()).unwrap();
+    t.rows[1].cells[0].insert_text("Север ", 0);
+    t.changed = true;
+    sync(&mut xml, &mut blocks);
+    assert!(xml.contains("Север "));
+    check::validate(&xml).unwrap();
+}
+
+#[test]
+fn replace_selected() {
+    let mut xml = include_str!("../Пример.fb2").to_string();
+    let mut blocks = parse(&xml).unwrap();
+    let r = &mut blocks.last_mut().unwrap().rich;
+    r.delete_char_range(0..r.text.chars().count());
+    r.insert_text("Новый текст", 0);
+    sync(&mut xml, &mut blocks);
+    assert!(xml.contains("<emphasis>Новый текст</emphasis>"));
+}
+
+impl Rich {
+    pub fn href(&self, r: Range<usize>) -> Option<String> {
+        let m = self
+            .marks
+            .iter()
+            .find(|m| m.tag == "a" && m.span.start <= r.start && m.span.end >= r.end)?;
+        let (_, s) = m.open.split_once(":href")?;
+        let s = s.trim_start().strip_prefix('=')?.trim_start();
+        let q = s.chars().next()?;
+        Some(
+            s[1..]
+                .split(q)
+                .next()?
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&"),
+        )
+    }
+    pub fn link(&mut self, mut r: Range<usize>, url: &str) -> Result<(), String> {
+        if let Some(m) = self
+            .marks
+            .iter()
+            .find(|m| m.tag == "a" && m.span.start <= r.start && m.span.end >= r.end)
+        {
+            r = m.span.clone();
+        }
+        if r.is_empty() || r.end > self.text.len() {
+            return Err("Выделите текст ссылки".into());
+        }
+        self.marks
+            .retain(|m| m.tag != "a" || m.span.end <= r.start || m.span.start >= r.end);
+        if !url.is_empty() {
+            let q = format!("{}a", self.prefix);
+            let u = esc(url).replace('"', "&quot;");
+            self.marks.insert(
+                0,
+                Mark {
+                    tag: "a".into(),
+                    span: r,
+                    open: format!(
+                        "<{q} xmlns:fbx=\"http://www.w3.org/1999/xlink\" fbx:href=\"{u}\">"
+                    ),
+                    close: format!("</{q}>"),
+                },
+            );
+        }
+        self.changed = true;
+        Ok(())
+    }
+}
+impl Table {
+    pub fn group(
+        &mut self,
+        a: (usize, usize),
+        b: (usize, usize),
+        split: bool,
+    ) -> Result<(), String> {
+        let pos = self.positions();
+        let x = |c: (usize, usize)| {
+            pos.get(c.0)
+                .and_then(|v| v.get(c.1))
+                .copied()
+                .ok_or("Повторите выделение")
+        };
+        let (ax, bx) = (x(a)?, x(b)?);
+        let (top, bottom, left, right) = (a.0.min(b.0), a.0.max(b.0), ax.min(bx), ax.max(bx));
+        if split {
+            for y in (top..=bottom).rev() {
+                for j in (0..pos[y].len()).rev() {
+                    if (left..=right).contains(&pos[y][j]) {
+                        self.action(y, j, "Разделить")?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !self.rectangular() {
+            return Err("Сначала разделите объединённые ячейки".into());
+        }
+        if left == right && top == bottom {
+            return Err("Выделите прямоугольник мышью или с Shift".into());
+        }
+        if right - left >= 256 || bottom - top >= 256 {
+            return Err("Слишком большой диапазон".into());
+        }
+        if top != bottom && right - left + 1 == self.rows[top].cells.len() {
+            return Err("В каждой строке FB2 должна оставаться хотя бы одна ячейка".into());
+        }
+        let mut merged = self.rows[top].cells[left].clone();
+        for y in top..=bottom {
+            for j in left..=right {
+                if (y, j) == (top, left) {
+                    continue;
+                }
+                let c = &self.rows[y].cells[j];
+                if c.attr("id").is_some() {
+                    return Err("У одной из ячеек есть ID".into());
+                }
+                merged.join(c.clone());
+            }
+        }
+        if right > left {
+            merged.set("colspan", &(right - left + 1).to_string())
+        }
+        if bottom > top {
+            merged.set("rowspan", &(bottom - top + 1).to_string())
+        }
+        for y in top..=bottom {
+            self.rows[y].cells.drain(left..=right);
+        }
+        self.rows[top].cells.insert(left, merged);
+        Ok(())
+    }
+}
+
+impl Table {
+    pub fn style_range(
+        &mut self,
+        a: (usize, usize),
+        b: (usize, usize),
+        cmd: &str,
+    ) -> Result<(), String> {
+        let p = self.positions();
+        let col = |(y, x): (usize, usize)| {
+            p.get(y)
+                .and_then(|row| row.get(x))
+                .copied()
+                .ok_or("Выберите ячейки ещё раз")
+        };
+        let (ax, bx) = (col(a)?, col(b)?);
+        let header = !self.rows[b.0].cells[b.1].close.ends_with("th>");
+        for y in a.0.min(b.0)..=a.0.max(b.0) {
+            for (j, c) in self.rows[y].cells.iter_mut().enumerate() {
+                if !(ax.min(bx)..=ax.max(bx)).contains(&p[y][j]) {
+                    continue;
+                }
+                match cmd {
+                    "Шапка" => c.rename(if header { "th" } else { "td" }),
+                    "Слева" => c.set("align", "left"),
+                    "Справа" => c.set("align", "right"),
+                    "По центру" => c.set("align", "center"),
+                    "Сверху" => c.set("valign", "top"),
+                    "Посередине" => c.set("valign", "middle"),
+                    "Снизу" => c.set("valign", "bottom"),
+                    _ => return Err("Недоступная команда".into()),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Rich {
+    pub fn inline_image(&mut self, at: usize, tag: String) -> Result<(), String> {
+        if !self.text.is_char_boundary(at) {
+            return Err("Неверная позиция курсора".into());
+        }
+        self.marks.push(Mark {
+            tag: "image".into(),
+            span: at..at,
+            open: tag,
+            close: String::new(),
+        });
+        self.changed = true;
+        Ok(())
+    }
+    pub fn note(&mut self) {
+        if let Some(m) = self.marks.first_mut().filter(|m| m.tag == "a") {
+            m.open = m.open.replacen(" xmlns:", " type=\"note\" xmlns:", 1);
+        }
+    }
+}

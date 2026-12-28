@@ -1,0 +1,13 @@
+/target/
+*.exe
+*.zip
+*.log
+*.tmp
+.env
+.env.*
+/Recovery/
+*.fb2
+!/Макет.fb2
+!/Макет-0.4.fb2
+!/Макет-0.5.fb2
+!/Пример.fb2

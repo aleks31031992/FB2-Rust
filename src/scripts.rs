@@ -1,0 +1,448 @@
+use super::*;
+use boa_engine::{Context as JsContext, Source};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn project(xml: &str, n: roxmltree::Node) -> Value {
+    let raw = &xml[n.range()];
+    if !n.is_element() {
+        return json!(["#text", "", {}, raw, "", n.text().unwrap_or("")]);
+    }
+    let name = n.tag_name().name();
+    let (tag, class) = match name {
+        "p" => ("P", ""),
+        "td" | "th" => ("P", name),
+        "subtitle" | "text-author" | "v" | "empty-line" => ("P", name),
+        "emphasis" => ("EM", ""),
+        "strong" => ("STRONG", ""),
+        "style" => ("SPAN", n.attribute("name").unwrap_or("style")),
+        "code" => ("SPAN", "code"),
+        "a" => ("A", ""),
+        "image" if n.parent_element().is_some_and(|p| p.has_tag_name("p")) => ("SPAN", "image"),
+        "strikethrough" => ("STRIKE", ""),
+        "sup" => ("SUP", ""),
+        "sub" => ("SUB", ""),
+        _ => ("DIV", name),
+    };
+    let mut attrs = json!({});
+    for a in n.attributes() {
+        attrs[if a.name() == "name" && name == "body" {
+            "fbname"
+        } else {
+            a.name()
+        }] = json!(a.value());
+    }
+    let (open, close) = if let Some(c) = n.first_child() {
+        (
+            &xml[n.range().start..c.range().start],
+            &xml[n.last_child().unwrap().range().end..n.range().end],
+        )
+    } else {
+        (raw, "")
+    };
+    let children = n.children().map(|c| project(xml, c)).collect::<Vec<_>>();
+    json!([tag, class, attrs, open, close, children])
+}
+fn execute(xml: &str, script: &str) -> Result<(String, String), String> {
+    let d = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let bodies: Vec<_> = d
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("body"))
+        .collect();
+    let mut data = vec![];
+    let first = bodies.first().ok_or("Нет текста")?.range().start;
+    let mut end = first;
+    for b in bodies {
+        if b.range().start > end {
+            data.push(json!(["#text", "", {}, &xml[end..b.range().start], "", ""]));
+        }
+        data.push(project(xml, b));
+        end = b.range().end;
+    }
+    let mut js = JsContext::default();
+    js.runtime_limits_mut().set_loop_iteration_limit(2_000_000);
+    js.runtime_limits_mut().set_recursion_limit(256);
+    let code = format!(
+        "const input={};\n{}",
+        serde_json::to_string(&data).unwrap(),
+        include_str!("fbe.js")
+    );
+    // IE exposes inflateBlock as a writable indexed property. Boa uses a setter.
+    let script =
+        regex::Regex::new(r"window\.external\.inflateBlock\(\s*([\w$]+)\s*\)\s*=\s*true\s*;")
+            .unwrap()
+            .replace_all(script, "window.external.inflateBlock($1);");
+    for part in [&code[..], script.as_ref(), "Run();"] {
+        js.eval(Source::from_bytes(part))
+            .map_err(|e| e.to_string())?;
+    }
+    let v = js
+        .eval(Source::from_bytes(
+            "JSON.stringify([root.xml(),messages.join('\\n')])",
+        ))
+        .map_err(|e| e.to_string())?;
+    let (body, msg): (String, String) = serde_json::from_str(
+        &v.as_string()
+            .ok_or("Нет результата")?
+            .to_std_string_escaped(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut result = xml.to_owned();
+    result.replace_range(first..end, &body);
+    parse(&result)?;
+    Ok((result, msg))
+}
+pub fn worker() {
+    let result = serde_json::from_reader::<_, (String, String)>(std::io::stdin().lock())
+        .map_err(|e| e.to_string())
+        .and_then(|(x, s)| execute(&x, &s));
+    let _ = serde_json::to_writer(std::io::stdout().lock(), &result);
+}
+fn child(xml: String, path: PathBuf) -> Result<(String, String), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let code = String::from_utf8(bytes).unwrap_or_else(|e| {
+        encoding_rs::WINDOWS_1251
+            .decode(e.as_bytes())
+            .0
+            .into_owned()
+    });
+    let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut p = cmd
+        .arg("--fbe-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pipe = p.stdin.take().unwrap();
+    let stdout = p.stdout.take().unwrap();
+    let writer = std::thread::spawn(move || serde_json::to_writer(pipe, &(xml, code)));
+    let reader = std::thread::spawn(move || {
+        serde_json::from_reader::<_, Result<(String, String), String>>(
+            stdout.take(128 * 1024 * 1024),
+        )
+    });
+    let timer = Instant::now();
+    loop {
+        if p.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        if timer.elapsed() > Duration::from_secs(12) {
+            let _ = p.kill();
+            let _ = p.wait();
+            return Err("Скрипт остановлен через 12 секунд".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    writer
+        .join()
+        .map_err(|_| "Ошибка передачи")?
+        .map_err(|e| e.to_string())?;
+    reader
+        .join()
+        .map_err(|_| "Нет ответа")?
+        .map_err(|e| format!("Ошибка движка: {e}"))?
+}
+#[derive(Default)]
+pub struct Runner {
+    pub launch: Option<PathBuf>,
+    running: Option<std::thread::JoinHandle<Result<(String, String), String>>>,
+    before: String,
+    preview: Option<String>,
+    note: String,
+    open: bool,
+    case_selection: Option<book::Selection>,
+}
+impl Editor {
+    pub fn scripts_ui(&mut self, ctx: &Context) {
+        if let Some(path) = self.script.launch.take() {
+            if self.code || self.description || self.name.is_empty() {
+                self.message = "Откройте книгу в режиме «Текст»".into();
+                return;
+            }
+            if path
+                .file_name()
+                .is_some_and(|n| n == "FBE_marker_editor.js")
+                && std::fs::read_to_string(&path).is_ok_and(|s| {
+                    s.contains("fbe_marker_panel") && s.contains("function chooseMarker")
+                })
+            {
+                self.start_markers();
+                return;
+            }
+            if self.script.running.is_none() {
+                sync(&mut self.xml, &mut self.blocks);
+                let xml = self.xml.clone();
+                self.script.before = xml.clone();
+                self.script.case_selection = None;
+                self.script.open = true;
+                self.script.preview = None;
+                if let Some(kind) = std::fs::read(&path).ok().and_then(|b| case_edition(&b)) {
+                    self.script.case_selection = Some(self.sel.clone());
+                    match self.case_preview(kind) {
+                        Ok(new) if new != self.xml => {
+                            self.script.note = format!(
+                                "Адаптация для FB2 Rust · {}\n{}",
+                                path.file_stem().unwrap_or_default().to_string_lossy(),
+                                parse(&new)
+                                    .ok()
+                                    .and_then(|a| a.get(self.sel.index).map(|b| b
+                                        .rich
+                                        .text
+                                        .chars()
+                                        .take(240)
+                                        .collect::<String>()))
+                                    .unwrap_or_default()
+                            );
+                            self.script.preview = Some(new);
+                        }
+                        Ok(_) => self.script.note = "Без изменений".into(),
+                        Err(e) => self.script.note = e,
+                    }
+                } else {
+                    self.script.note = format!("Выполняется {}", path.display());
+                    self.script.running = Some(std::thread::spawn(move || {
+                        let (result, mut message) = child(xml.clone(), path)?;
+                        if result != xml {
+                            if let Err(issue) = check::validate(&result) {
+                                message.push_str("\nПроверка результата обнаружила ошибки. Проверьте их перед сохранением.\n");
+                                message.push_str(&issue);
+                            }
+                        }
+                        Ok((result, message))
+                    }));
+                }
+            }
+        }
+        let s = &mut self.script;
+        if s.running.as_ref().is_some_and(|t| t.is_finished()) {
+            match s
+                .running
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or(Err("Сбой процесса".into()))
+            {
+                Err(e) => s.note = format!("Скрипт не выполнен. Книга не изменена.\n{e}"),
+                Ok((x, m)) => {
+                    if x == s.before {
+                        s.note = format!("Без изменений\n{m}");
+                    } else {
+                        let at = s
+                            .before
+                            .bytes()
+                            .zip(x.bytes())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let snippet = |v: &str| {
+                            v[v.floor_char_boundary(at.saturating_sub(60))
+                                ..v.floor_char_boundary(at + 130)]
+                                .to_owned()
+                        };
+                        s.note = format!(
+                            "{m}\nПервое различие\nБыло: {}\nСтало: {}",
+                            snippet(&s.before),
+                            snippet(&x)
+                        );
+                        s.preview = Some(x);
+                    }
+                }
+            }
+        }
+        if s.running.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let mut apply = false;
+        Window::new("Результат скрипта")
+            .open(&mut s.open)
+            .default_width(510.)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    ui.label(&s.note);
+                });
+                if s.preview.is_some() {
+                    apply = ui.button("Применить к книге").clicked();
+                }
+            });
+        if apply {
+            if !self.code {
+                sync(&mut self.xml, &mut self.blocks);
+            }
+            if self.script.before != self.xml || self.code {
+                self.script.note = "Документ уже изменился. Запустите скрипт повторно.".into();
+                self.script.preview = None;
+            } else if let Some(xml) = self.script.preview.take() {
+                self.message = self.commit(xml).err().unwrap_or_default();
+                if let Some(mut sel) = self.script.case_selection.take() {
+                    sel.range = 0..0;
+                    self.sel = sel;
+                    self.go = true;
+                }
+                self.script.open = false;
+            }
+        }
+        if !self.script.open && self.script.running.is_none() {
+            self.script.before.clear();
+            self.script.preview = None;
+        }
+    }
+}
+
+#[test]
+fn script_host() {
+    let xml = include_str!("../Макет.fb2");
+    let (new,note)=execute(xml,r#"function Run(){var all=document.getElementById("fbw_body").getElementsByTagName("P");all[0].innerText="Другой заголовок";MsgBox("Готово");}"#).unwrap();
+    assert!(new.contains("Другой заголовок"));
+    assert_eq!(note, "Готово");
+    assert!(execute(xml, "function Run(){new ActiveXObject('unsupported')}").is_err());
+    check::validate(&new).unwrap();
+}
+
+#[test]
+fn high_level_api() {
+    let xml = include_str!("../Макет-0.5.fb2");
+    let (book, msg) = execute(xml, include_str!("../Примеры-скриптов/03_Пробелы-FBE.js")).unwrap();
+    assert_eq!(book, xml.replace("а  ты", "а ты"));
+    assert_eq!(msg, "Исправлено фрагментов: 1");
+    assert!(
+        execute(xml, "function Run(){FBE.message(FBE.sections().length);}")
+            .unwrap()
+            .1
+            == "2"
+    );
+}
+
+// Recognise only the exact legacy editions tested with this adapter.
+fn case_edition(bytes: &[u8]) -> Option<u8> {
+    let id = bytes
+        .iter()
+        .fold(0u64, |h, &b| h.wrapping_mul(131).wrapping_add(b as u64));
+    Some(match id {
+        3846289415100219334 => 1,
+        2235972488447933640 => 2,
+        7111149147301694892 => 4,
+        16742384837621053925 => 5,
+        6306135545905474539 => 6,
+        4673750265219990877 => 7,
+        _ => return None,
+    })
+}
+fn convert_case(
+    r: &mut Rich,
+    mut range: std::ops::Range<usize>,
+    mut kind: u8,
+) -> Result<(), String> {
+    if kind == 6 {
+        range = 0..r.text.len()
+    } else if range.is_empty() {
+        range = nav::word(&r.text, range.start)
+    }
+    let text = r
+        .text
+        .get(range.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or("Выделите фрагмент или поставьте курсор на слово")?;
+    if kind == 7 {
+        kind = if text == text.to_uppercase() {
+            2
+        } else if text == text.to_lowercase() {
+            4
+        } else {
+            1
+        }
+    }
+    let mut first = true;
+    let mut positions = vec![(0, 0)];
+    let mut value = String::new();
+    for (i, c) in text.char_indices() {
+        let upper = kind == 1 || matches!(kind, 4 | 5 | 6) && first && c.is_alphabetic();
+        if upper {
+            value.extend(c.to_uppercase())
+        } else if kind == 6 {
+            value.push(c)
+        } else {
+            value.extend(c.to_lowercase())
+        }
+        if c.is_alphabetic() {
+            first = false
+        } else if kind == 5 && !c.is_numeric() {
+            first = true
+        }
+        positions.push((i + c.len_utf8(), value.len()));
+    }
+    let shift = |at: usize| {
+        if at <= range.start {
+            at
+        } else if at >= range.end {
+            at - range.len() + value.len()
+        } else {
+            range.start + positions[positions.partition_point(|p| p.0 < at - range.start)].1
+        }
+    };
+    for m in &mut r.marks {
+        m.span = shift(m.span.start)..shift(m.span.end)
+    }
+    r.text.replace_range(range, &value);
+    r.changed = true;
+    Ok(())
+}
+impl Editor {
+    fn case_preview(&mut self, kind: u8) -> Result<String, String> {
+        let mut xml = self.xml.clone();
+        let mut blocks = parse(&xml)?;
+        let block = blocks.get_mut(self.sel.index).ok_or("Выберите абзац")?;
+        let r = if let Some((y, x)) = self.sel.cell {
+            let table = block.table.as_mut().ok_or("Нет таблицы")?;
+            table.changed = true;
+            table
+                .rows
+                .get_mut(y)
+                .and_then(|row| row.cells.get_mut(x))
+                .ok_or("Выберите ячейку")?
+        } else {
+            &mut block.rich
+        };
+        convert_case(r, self.sel.range.clone(), kind)?;
+        sync(&mut xml, &mut blocks);
+        parse(&xml)?;
+        Ok(xml)
+    }
+}
+#[test]
+fn legacy_cases() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.commit(e.xml.replace("<p></p>", "<p>оДин <strong>два</strong></p>"))
+        .unwrap();
+    e.sel.index = 1;
+    e.sel.range = 0..e.blocks[1].rich.text.len();
+    for (k, want) in [
+        (1, "ОДИН <strong>ДВА"),
+        (2, "один <strong>два"),
+        (4, "Один <strong>два"),
+        (5, "Один <strong>Два"),
+        (6, "ОДин <strong>два"),
+        (7, "ОДИН <strong>ДВА"),
+    ] {
+        assert!(e.case_preview(k).unwrap().contains(want))
+    }
+}
+#[test]
+fn legacy_js() {
+    let xml = include_str!("../Макет-0.5.fb2");
+    let (after,_)=execute(xml,r#"function Run(){var s=FBE.sections()[0];var line=document.createElement("P");s.insertBefore(line,s.firstChild);window.external.inflateBlock(line)=true;}"#).unwrap();
+    assert_eq!(
+        after.matches("empty-line").count(),
+        xml.matches("empty-line").count() + 1
+    );
+    let (after,_)=execute(xml,r#"function Run(){for(const p of FBE.paragraphs()){if(p.getElementsByTagName("STRONG").length>0&&!p.getElementsByTagName("A").length){p.innerHTML=p.innerHTML.replace("08:20","10:30");}}}"#).unwrap();
+    assert!(after.contains("10:30"));
+}
