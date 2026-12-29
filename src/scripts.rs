@@ -588,6 +588,29 @@ fn editable_scripts() {
     ] {
         assert!(execute(&xml, script).unwrap().1.starts_with("@review:"));
     }
+    let (_, message) = execute(
+        &xml,
+        include_str!("../Scripts/Подзаголовки_и_пустые_строки.js"),
+    )
+    .unwrap();
+    assert!(message.contains("Подзаголовков преобразовано:"));
+}
+
+#[test]
+fn subtitle_and_blank_lines_script_adapts_legacy_script() {
+    let xml = include_str!("../Макет.fb2").replace(
+        "<p></p>",
+        "<section><title><p>Раздел</p></title><p class=\"subtitle\">Подзаголовок</p><p>А</p><p>Б</p></section>",
+    );
+    let (out, message) = execute(
+        &xml,
+        include_str!("../Scripts/Подзаголовки_и_пустые_строки.js"),
+    )
+    .unwrap();
+    assert!(message.contains("Подзаголовков преобразовано: 1"));
+    assert!(out.contains("<empty-line/>"));
+    assert!(!out.contains("class=\"subtitle\""));
+    check::validate(&out).unwrap();
 }
 
 #[test]
