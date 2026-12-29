@@ -45,8 +45,14 @@ jobs:
         shell: pwsh
         run: |
           cmake -S qt-shell -B qt-shell/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
-          cmake --build qt-shell/build --config Release
-          windeployqt --release --no-translations qt-shell/build/Release/fb2-rust-qt.exe
+
+      - name: Compile Qt 6 prototype
+        shell: pwsh
+        run: cmake --build qt-shell/build --config Release --verbose
+
+      - name: Deploy Qt 6 runtime
+        shell: pwsh
+        run: windeployqt --release --no-translations qt-shell/build/Release/fb2-rust-qt.exe
 
       - name: Package portable Windows build
         shell: pwsh
