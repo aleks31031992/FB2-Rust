@@ -66,11 +66,34 @@ jobs:
           '@ | Set-Content -Encoding ascii "$package\FB2-Rust.cmd"
           Compress-Archive -Path "$package\*" -DestinationPath "$package.zip" -Force
 
+      - name: Package Qt 6 Windows prototype
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'FB2-Rust-Qt-Windows-x64'
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item 'qt-shell/build/Release/fb2-rust-qt.exe' $package
+          Get-ChildItem 'qt-shell/build/Release' -File | Where-Object { $_.Name -ne 'fb2-rust-qt.exe' } | Copy-Item -Destination $package
+          Copy-Item 'README.md', 'Инструкция-0.9.txt' $package
+          @'
+          @echo off
+          start "FB2 Rust Qt" "%~dp0fb2-rust-qt.exe" %*
+          '@ | Set-Content -Encoding ascii "$package\FB2-Rust-Qt.cmd"
+          Compress-Archive -Path "$package\*" -DestinationPath "$package.zip" -Force
+
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: FB2-Rust-Windows-x64
           path: FB2-Rust-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Qt prototype
+        uses: actions/upload-artifact@v4
+        with:
+          name: FB2-Rust-Qt-Windows-x64
+          path: FB2-Rust-Qt-Windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -82,4 +105,6 @@ jobs:
           name: FB2 Rust Windows test ${{ github.run_number }}
           prerelease: true
           generate_release_notes: false
-          files: FB2-Rust-Windows-x64.zip
+          files: |
+            FB2-Rust-Windows-x64.zip
+            FB2-Rust-Qt-Windows-x64.zip
