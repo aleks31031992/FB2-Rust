@@ -882,6 +882,7 @@ impl Editor {
                             .hint_above(p.display().to_string())
                             .clicked()
                         {
+                            self.script.queued_selection = Some(self.sel.clone());
                             self.script.launch = Some(p.clone());
                         }
                     }

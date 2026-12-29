@@ -27,12 +27,25 @@ function createElement(name){
     const n=build([type,"",{},"","",[]],null);n.fresh=true;
     Object.defineProperty(n,"style",{get:unsupportedDialog});return n;
 }
+function matchesSelector(n, selector){
+    selector=String(selector).trim();
+    if(!selector)return false;
+    if(selector.startsWith('#'))return n.id===selector.slice(1);
+    const attr=selector.match(/^([^\[.]*)\[([^=\]]+)(?:=["']?([^\]"']+)["']?)?\]$/);
+    if(attr){return (!attr[1]||matchesSelector(n,attr[1]))&&n.hasAttribute(attr[2])&&(!attr[3]||n.getAttribute(attr[2])===attr[3]);}
+    const parts=selector.split('.');
+    const tag=parts[0];
+    return (!tag||tag==='*'||n.nodeName===tag.toUpperCase()) && parts.slice(1).every(c=>n.className.split(/\s+/).includes(c));
+}
+function selectAll(root,selector){
+    return [root,...root.getElementsByTagName('*')].filter(n=>matchesSelector(n,selector));
+}
 
 function build(item,parentNode){
     const [tag,cls,attrs,open,close,content]=item;
     let value=tag==="#text"?content:null;
     const node={
-        rawOpen:open,rawOnly:tag==="#text" && (open.startsWith("<!--") || open.startsWith("<?")),parentNode, nodeName:tag,tagName:tag,nodeType:tag==="#text"?3:1,className:cls,
+        rawOpen:open,rawOnly:tag==="#text" && (open.startsWith("<!--") || open.startsWith("<?")),parentNode, nodeName:tag,tagName:tag,nodeType:tag==="#text"?3:1,className:cls,newAttrs:{},
         childNodes:[],get children(){return this.childNodes.filter(n=>n.nodeType===1)},
         get parentElement(){return this.parentNode},
         get firstElementChild(){return this.children[0]||null},
@@ -53,17 +66,21 @@ function build(item,parentNode){
         },
         getAttribute(k){if(k==="class"||k==="className")return this.className;return Object.hasOwn(attrs,k)?attrs[k]:k==="id"?"":null;},
         get id(){return attrs.id||""},get href(){return attrs.href||""},
+        get outerHTML(){return this.xml()},
+        get classList(){return {contains:c=>this.className.split(/\s+/).includes(c),add:c=>{this.className=(this.className+' '+c).trim()},remove:c=>{this.className=this.className.split(/\s+/).filter(x=>x&&x!==c).join('')}}},
+        querySelectorAll(selector){return selectAll(this,selector)},
+        querySelector(selector){return this.querySelectorAll(selector)[0]||null},
         setAttribute(k,v){
             v=String(v);
             if(k==="id"){attrs.id=v;this.newId=true;this.dropId=false;}
             else if(k==="href"&&tag==="A"){attrs.href=v;this.newHref=true;}
             else if(k==="class"||k==="className"){this.className=v;}
-            else throw Error("Изменение атрибута "+k+" не поддерживается");
+            else {attrs[k]=v;this.newAttrs[k]=true;}
         },
         removeAttribute(k){
             if(k==="id"){delete attrs.id;this.dropId=true}
             else if(k==="class"||k==="className"){this.className=""}
-            else throw Error("Атрибут не поддерживается: "+k);
+            else {delete attrs[k];delete this.newAttrs[k];}
         },
         removeNode(deep){
             const a=this.parentNode.childNodes;
@@ -128,6 +145,10 @@ function build(item,parentNode){
                 else start=start.replace(/\/?>$/,m=>' xmlns:fbx="http://www.w3.org/1999/xlink" fbx:href="'+href+'"'+m);
             }
             if(this.dropId)start=start.replace(/\s+id\s*=\s*(?:"[^"]*"|'[^']*')/,"");
+            for(const k of Object.keys(this.newAttrs)){
+                if(!this.newAttrs[k]||k==="id"||k==="href"||k==="class"||k==="className")continue;
+                if(!new RegExp('\\s'+k+'\\s*=').test(start))start=start.replace(/\/?>$/,m=>' '+k+'="'+attrText(attrs[k])+'"'+m);
+            }
             if(!this.fresh&&this.className!==cls){
                 if(tag!=="P"||this.className!=="")throw Error("Изменение класса не поддерживается");
                 start=start.replace(/^<[\w:-]+/,"<p");end="</p>";
@@ -148,7 +169,7 @@ root.parentNode=host;
 host.childNodes=[root,boundary];
 function unsupportedDialog(){throw Error("Этот скрипт требует HTML-окно Internet Explorer. Интерактивную панель нужно адаптировать для FB2 Rust.")}
 window.showModalDialog=window.showModelessDialog=unsupportedDialog;
-const document={body:host,get links(){return root.getElementsByTagName("A")},createElement,createTextNode,getElementsByClassName:n=>root.getElementsByClassName(n),getElementById:id=>nodes.find(n=>n.id===id)||null,getElementsByTagName:n=>root.getElementsByTagName(n)};
+const document={body:host,get links(){return root.getElementsByTagName("A")},createElement,createTextNode,getElementsByClassName:n=>root.getElementsByClassName(n),getElementById:id=>nodes.find(n=>n.id===id)||null,getElementsByTagName:n=>root.getElementsByTagName(n),getElementsByName:n=>nodes.filter(v=>v.getAttribute('name')===n),querySelectorAll:n=>selectAll(root,n),querySelector:n=>selectAll(root,n)[0]||null};
 
 
 // High-level helpers for portable FB2 scripts. No browser APIs required.

@@ -433,11 +433,20 @@ fn form(ui: &mut Ui, parent: Node, order: &[(&str, &str)], patch: &mut Patch) {
 }
 impl Editor {
     pub fn metadata(&mut self, ui: &mut Ui) {
-        ui.heading("Описание книги");
+        ui.horizontal(|ui| {
+            ui.heading("Данные документа");
+            ui.weak("FictionBook 2 · описание и служебные поля");
+        });
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["Книга", "Оригинал", "Документ", "Издание", "Дополнительно"]
-                .iter()
-                .enumerate()
+            for (i, label) in [
+                "О книге",
+                "Об оригинале",
+                "О документе",
+                "Об издании",
+                "Дополнительно",
+            ]
+            .iter()
+            .enumerate()
             {
                 ui.selectable_value(&mut self.meta_tab, i, *label);
             }

@@ -165,6 +165,7 @@ fn child(xml: String, path: PathBuf) -> Result<(String, String), String> {
 #[derive(Default)]
 pub struct Runner {
     pub launch: Option<PathBuf>,
+    pub queued_selection: Option<book::Selection>,
     running: Option<std::thread::JoinHandle<Result<(String, String), String>>>,
     before: String,
     preview: Option<String>,
@@ -175,6 +176,10 @@ pub struct Runner {
 impl Editor {
     pub fn scripts_ui(&mut self, ctx: &Context) {
         if let Some(path) = self.script.launch.take() {
+            if let Some(selection) = self.script.queued_selection.take() {
+                self.sel = selection;
+                self.go = true;
+            }
             if self.code || self.description || self.name.is_empty() {
                 self.message = "Откройте книгу в режиме «Текст»".into();
                 return;
@@ -583,4 +588,19 @@ fn editable_scripts() {
     ] {
         assert!(execute(&xml, script).unwrap().1.starts_with("@review:"));
     }
+}
+
+#[test]
+fn common_dom_helpers_are_available_to_old_scripts() {
+    let xml = include_str!("../Макет.fb2");
+    let script = r#"function Run(){
+        var root=document.querySelector('#fbw_body');
+        var ps=root.querySelectorAll('P');
+        var all=document.getElementsByClassName('section');
+        if(!root || !ps.length || !all.length) throw Error('DOM helpers missing');
+        ps[0].setAttribute('data-test','ok');
+        MsgBox(ps[0].outerHTML.indexOf('data-test')>=0 ? 'ok' : 'bad');
+    }"#;
+    let (_, message) = execute(xml, script).unwrap();
+    assert_eq!(message, "ok");
 }

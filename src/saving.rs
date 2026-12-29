@@ -14,6 +14,7 @@ pub(super) struct Job {
     path: Option<PathBuf>,
     charset: String,
     xml: String,
+    blocks: Option<Vec<Block>>,
     stamp: u64,
 }
 
@@ -26,7 +27,10 @@ pub(super) struct Saved {
 }
 
 impl Job {
-    pub(super) fn run(self) -> Result<Option<Saved>, String> {
+    pub(super) fn run(mut self) -> Result<Option<Saved>, String> {
+        if let Some(mut blocks) = self.blocks.take() {
+            sync(&mut self.xml, &mut blocks);
+        }
         let mode = self.mode;
         let charset = self.charset;
         let path = if mode == 0 && self.path.is_some() {
@@ -78,13 +82,11 @@ impl Job {
 
 impl Editor {
     pub(super) fn save_job(&mut self, mode: u8) -> Job {
-        if !self.code {
-            sync(&mut self.xml, &mut self.blocks);
-        }
         Job {
             mode,
             name: self.name.clone(),
             xml: self.xml.clone(),
+            blocks: (!self.code).then(|| self.blocks.clone()),
             path: self.path.clone(),
             stamp: self.stamp,
             charset: if self.prefs.original && !self.encoding.is_empty() {
