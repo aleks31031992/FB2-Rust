@@ -5,14 +5,24 @@
 #include <QMessageBox>
 #include <QSaveFile>
 #include <QTextEdit>
+#include <QTreeWidget>
+#include <QSplitter>
+#include <QRegularExpression>
 
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
+        tree = new QTreeWidget(this);
+        tree->setHeaderLabel(QStringLiteral("Секции"));
+        tree->setMinimumWidth(240);
         editor = new QTextEdit(this);
         editor->setAcceptRichText(false);
         editor->setPlaceholderText(QStringLiteral("Откройте FB2-файл для редактирования"));
-        setCentralWidget(editor);
+        auto *splitter = new QSplitter(this);
+        splitter->addWidget(tree);
+        splitter->addWidget(editor);
+        splitter->setStretchFactor(1, 1);
+        setCentralWidget(splitter);
         resize(1100, 760);
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6"));
         auto *file = menuBar()->addMenu(QStringLiteral("Файл"));
@@ -21,6 +31,11 @@ public:
         file->addAction(QStringLiteral("Сохранить как…"), this, &MainWindow::saveAs);
         file->addSeparator();
         file->addAction(QStringLiteral("Выход"), this, &QWidget::close);
+        connect(tree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
+            if (!item) return;
+            QTextCursor cursor(editor->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt()));
+            editor->setTextCursor(cursor);
+        });
     }
 private:
     void open() {
@@ -29,8 +44,24 @@ private:
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
         editor->setPlainText(QString::fromUtf8(file.readAll()));
+        rebuildTree();
         current = path;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
+    }
+
+    void rebuildTree() {
+        tree->clear();
+        const auto text = editor->toPlainText();
+        QRegularExpression section(QStringLiteral("<section\\b"), QRegularExpression::CaseInsensitiveOption);
+        auto it = section.globalMatch(text);
+        int number = 1;
+        while (it.hasNext()) {
+            const auto match = it.next();
+            auto *item = new QTreeWidgetItem(tree, {QStringLiteral("Секция %1").arg(number++)});
+            item->setData(0, Qt::UserRole, text.left(match.capturedStart()).count('\n'));
+        }
+        if (tree->topLevelItemCount() == 0)
+            new QTreeWidgetItem(tree, {QStringLiteral("Текст документа")});
     }
     void save() { if (current.isEmpty()) saveAs(); else write(current); }
     void saveAs() {
@@ -44,6 +75,7 @@ private:
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
     }
     QTextEdit *editor{};
+    QTreeWidget *tree{};
     QString current;
 };
 
