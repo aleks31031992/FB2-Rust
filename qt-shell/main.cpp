@@ -5,6 +5,8 @@
 #include <QMessageBox>
 #include <QSaveFile>
 #include <QTextEdit>
+#include <QTextCursor>
+#include <QLineEdit>
 #include <QTreeWidget>
 #include <QSplitter>
 #include <QRegularExpression>
@@ -74,11 +76,15 @@ private:
         int number = 1;
         while (it.hasNext()) {
             const auto match = it.next();
-            auto *item = new QTreeWidgetItem(tree, {QStringLiteral("Секция %1").arg(number++)});
+            auto *item = new QTreeWidgetItem();
+            item->setText(0, QStringLiteral("Секция %1").arg(number++));
+            tree->addTopLevelItem(item);
             item->setData(0, Qt::UserRole, text.left(match.capturedStart()).count('\n'));
         }
         if (tree->topLevelItemCount() == 0)
-            new QTreeWidgetItem(tree, {QStringLiteral("Текст документа")});
+            auto *item = new QTreeWidgetItem();
+            item->setText(0, QStringLiteral("Текст документа"));
+            tree->addTopLevelItem(item);
     }
     void save() { if (current.isEmpty()) saveAs(); else write(current); }
     void saveAs() {
