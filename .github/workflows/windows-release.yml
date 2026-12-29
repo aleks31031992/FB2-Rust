@@ -48,7 +48,17 @@ jobs:
 
       - name: Compile Qt 6 prototype
         shell: pwsh
-        run: cmake --build qt-shell/build --config Release --verbose
+        run: |
+          cmake --build qt-shell/build --config Release --verbose 2>&1 | Tee-Object qt-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Qt build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qt-build-log
+          path: qt-build.log
+          if-no-files-found: ignore
 
       - name: Deploy Qt 6 runtime
         shell: pwsh
