@@ -33,7 +33,9 @@ public:
         file->addAction(QStringLiteral("Открыть…"), this, &MainWindow::open);
         file->addAction(QStringLiteral("Сохранить"), this, &MainWindow::save);
         file->addAction(QStringLiteral("Сохранить как…"), this, &MainWindow::saveAs);
-        file->addAction(QStringLiteral("Найти…"), this, &MainWindow::findText, QKeySequence::Find);
+        auto *find = file->addAction(QStringLiteral("Найти…"));
+        find->setShortcut(QKeySequence::Find);
+        connect(find, &QAction::triggered, this, &MainWindow::findText);
         file->addSeparator();
         file->addAction(QStringLiteral("Выход"), this, &QWidget::close);
         connect(editor, &QTextEdit::textChanged, this, [this] { dirty = true; });
