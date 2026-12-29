@@ -81,10 +81,11 @@ private:
             tree->addTopLevelItem(item);
             item->setData(0, Qt::UserRole, text.left(match.capturedStart()).count('\n'));
         }
-        if (tree->topLevelItemCount() == 0)
+        if (tree->topLevelItemCount() == 0) {
             auto *item = new QTreeWidgetItem();
             item->setText(0, QStringLiteral("Текст документа"));
             tree->addTopLevelItem(item);
+        }
     }
     void save() { if (current.isEmpty()) saveAs(); else write(current); }
     void saveAs() {
