@@ -25,6 +25,19 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
+      # Qt is installed in CI now so the new Qt shell can be introduced
+      # without changing the existing egui build until the first prototype
+      # is ready.
+      - name: Install Qt 6 for the migration shell
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: 'qtsvg'
+          cache: true
+
       - name: Build
         shell: pwsh
         run: cargo build --locked --release --target x86_64-pc-windows-msvc
