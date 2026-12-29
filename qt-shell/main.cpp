@@ -8,6 +8,8 @@
 #include <QTreeWidget>
 #include <QSplitter>
 #include <QRegularExpression>
+#include <QInputDialog>
+#include <QCloseEvent>
 
 class MainWindow final : public QMainWindow {
 public:
@@ -29,8 +31,10 @@ public:
         file->addAction(QStringLiteral("Открыть…"), this, &MainWindow::open);
         file->addAction(QStringLiteral("Сохранить"), this, &MainWindow::save);
         file->addAction(QStringLiteral("Сохранить как…"), this, &MainWindow::saveAs);
+        file->addAction(QStringLiteral("Найти…"), this, &MainWindow::findText, QKeySequence::Find);
         file->addSeparator();
         file->addAction(QStringLiteral("Выход"), this, &QWidget::close);
+        connect(editor, &QTextEdit::textChanged, this, [this] { dirty = true; });
         connect(tree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (!item) return;
             QTextCursor cursor(editor->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt()));
@@ -44,9 +48,22 @@ private:
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
         editor->setPlainText(QString::fromUtf8(file.readAll()));
+        dirty = false;
         rebuildTree();
         current = path;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
+    }
+
+    void findText() {
+        bool ok = false;
+        const auto needle = QInputDialog::getText(this, QStringLiteral("Найти"),
+            QStringLiteral("Текст:"), QLineEdit::Normal, lastFind, &ok);
+        if (!ok || needle.isEmpty()) return;
+        lastFind = needle;
+        if (!editor->find(needle)) {
+            editor->moveCursor(QTextCursor::Start);
+            editor->find(needle);
+        }
     }
 
     void rebuildTree() {
@@ -73,10 +90,22 @@ private:
         if (!file.open(QIODevice::WriteOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
         file.write(editor->toPlainText().toUtf8());
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
+        else dirty = false;
+    }
+
+    void closeEvent(QCloseEvent *event) override {
+        if (!dirty) { event->accept(); return; }
+        const auto answer = QMessageBox::question(this, QStringLiteral("Сохранение"),
+            QStringLiteral("Сохранить изменения?"), QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        if (answer == QMessageBox::Save) { save(); event->accept(); }
+        else if (answer == QMessageBox::Discard) event->accept();
+        else event->ignore();
     }
     QTextEdit *editor{};
     QTreeWidget *tree{};
     QString current;
+    QString lastFind;
+    bool dirty = false;
 };
 
 int main(int argc, char **argv) {
