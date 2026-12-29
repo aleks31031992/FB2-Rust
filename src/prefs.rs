@@ -283,7 +283,7 @@ ui.group(|ui| {
     if ui.button("+ Добавить папки…").clicked() {
         if let Some(paths) = rfd::FileDialog::new().pick_folders() { p.sources.extend(paths); }
     }
-    ui.small("В меню «Скрипты» видны только подключённые папки. Отдельные файлы доступны в библиотеке.");
+    ui.small("Укажите папки со скриптами. Все JS-файлы внутри них автоматически появятся в меню «Скрипты».");
     ScrollArea::vertical().id_salt("script-settings").max_height(140.).show(ui, |ui| {
         p.sources.retain(|path| ui.horizontal(|ui| {
             let remove = ui.small_button("×").hint_above("Отключить без удаления с диска").clicked();

@@ -240,15 +240,6 @@ impl Extra {
                             refresh = true;
                         }
                     }
-                    if ui.button("+ Файлы JS").clicked() {
-                        if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter("JavaScript", &["js"])
-                            .pick_files()
-                        {
-                            self.roots.extend(paths);
-                            refresh = true;
-                        }
-                    }
                     if ui.button("Обновить").clicked() {
                         refresh = true;
                     }
@@ -286,30 +277,6 @@ impl Extra {
                         for p in &self.files {
                             if p.display().to_string().to_lowercase().contains(&needle) {
                                 ui.horizontal(|ui| {
-                                    let mut pinned = self.pins.contains(p);
-                                    if ui
-                                        .checkbox(&mut pinned, "")
-                                        .on_hover_text("На панель быстрого запуска")
-                                        .changed()
-                                    {
-                                        if pinned {
-                                            self.pins.insert(p.clone());
-                                        } else {
-                                            self.pins.remove(p);
-                                        }
-                                        if let Some(path) = config() {
-                                            if let Err(e) = std::fs::write(
-                                                path.with_extension("pins"),
-                                                self.pins
-                                                    .iter()
-                                                    .map(|p| p.display().to_string())
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n"),
-                                            ) {
-                                                *message = e.to_string();
-                                            }
-                                        }
-                                    }
                                     if ui.small_button("Запустить").clicked() {
                                         *launch = Some(p.clone());
                                     }

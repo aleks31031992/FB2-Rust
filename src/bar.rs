@@ -873,19 +873,6 @@ impl Editor {
                     ui.menu_image_text_button(sprite(ui, 400, 16.), "Скрипты ▾", |ui| {
                         self.folder_list(ui, body)
                     });
-                    for p in self.extra.pins.intersection(&self.extra.files) {
-                        if ui
-                            .add_enabled(
-                                body,
-                                Button::new(clean(&p.file_stem().unwrap().to_string_lossy())),
-                            )
-                            .hint_above(p.display().to_string())
-                            .clicked()
-                        {
-                            self.script.queued_selection = Some(self.sel.clone());
-                            self.script.launch = Some(p.clone());
-                        }
-                    }
                 });
             }
             if body {
