@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 use eframe::egui::*;
 use fb2_rust::*;
+mod attachments;
 mod bar;
 mod book;
 mod commands;
@@ -10,10 +11,16 @@ mod markers;
 mod meta;
 mod nav;
 mod objects;
+mod page;
 mod prefs;
+mod saving;
 mod scripts;
 mod search;
+mod sections;
+mod selection;
+mod table_review;
 mod tree;
+use bar::ButtonHint;
 use book::Change;
 use std::io::Write;
 
@@ -34,10 +41,15 @@ struct Editor {
     path: Option<std::path::PathBuf>,
     stamp: u64,
     save_mode: u8,
+    manual_save: Option<saving::State>,
     panels: [bool; 5],
     help: bool,
     settings: bool,
+    picker: Option<page::Picker>,
+    attachments: Option<attachments::Manager>,
+    description_end: Option<(usize, usize)>,
     markers: Option<markers::Panel>,
+    tables: Option<table_review::Review>,
     pub meta_tab: usize,
     pub script: scripts::Runner,
     pub tree_filter: String,
@@ -45,8 +57,9 @@ struct Editor {
     id_edit: Option<String>,
     pub targets: Vec<objects::Target>,
     pub target: Option<usize>,
-    covers: Vec<String>,
+    covers: Vec<(usize, String)>,
     sel: book::Selection,
+    span: selection::Span,
     source: std::ops::Range<usize>,
     go: bool,
     find: search::Search,
@@ -58,6 +71,7 @@ struct Editor {
     redo: Vec<Change>,
     xml: String,
     blocks: Vec<Block>,
+    layout_cache: book::LayoutCache,
     code: bool,
     dirty: bool,
     reparse: bool,
@@ -70,16 +84,43 @@ struct Editor {
     info: Vec<(String, String)>,
 }
 
-fn confirm() -> bool {
-    rfd::MessageDialog::new()
-        .set_title("FB2 Rust")
-        .set_description("Отбросить несохранённые изменения?")
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == rfd::MessageDialogResult::Yes
-}
-
 impl Editor {
+    fn confirm_save(&mut self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        let choice = rfd::MessageDialog::new()
+            .set_title("FB2 Rust")
+            .set_description(format!("Сохранить изменения в файле «{}»?", self.name))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show();
+        match self.resolve_save(choice) {
+            Ok(proceed) => proceed,
+            Err(error) => {
+                self.message = error.clone();
+                rfd::MessageDialog::new()
+                    .set_title("Не удалось сохранить книгу")
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_description(error)
+                    .show();
+                false
+            }
+        }
+    }
+
+    fn resolve_save(&mut self, choice: rfd::MessageDialogResult) -> Result<bool, String> {
+        match choice {
+            rfd::MessageDialogResult::Yes => {
+                self.save_mode = 0;
+                self.try_save()?;
+                // Отмена в диалоге выбора имени оставляет книгу изменённой.
+                Ok(!self.dirty)
+            }
+            rfd::MessageDialogResult::No => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
     fn open(&mut self) -> Result<(), String> {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("FictionBook", &["fb2"])
@@ -90,11 +131,13 @@ impl Editor {
         self.open_path(path)
     }
     fn open_path(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        if !self.confirm_save() {
+            return Ok(());
+        }
+        // При повторном открытии читаем уже сохранённую версию.
         let (xml, encoding) = prefs::decode(&std::fs::read(&path).map_err(|e| e.to_string())?)?;
         let blocks = parse(&xml)?;
-        if self.dirty && !confirm() {
-            return Err("Открытие отменено".into());
-        } else {
+        {
             self.discard_draft();
             *self = Self {
                 encoding,
@@ -178,63 +221,22 @@ impl Editor {
         self.message.clear();
         Ok(())
     }
+    fn try_save(&mut self) -> Result<(), String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.save())).unwrap_or_else(
+            |_| {
+                Err(format!(
+                    "Внутренняя ошибка сохранения. Журнал в {}",
+                    recovery().display()
+                ))
+            },
+        )
+    }
+
     fn save(&mut self) -> Result<(), String> {
-        if !self.code {
-            sync(&mut self.xml, &mut self.blocks);
-        }
         let mode = std::mem::take(&mut self.save_mode);
-        let path = if mode == 0 && self.path.is_some() {
-            self.path.clone().unwrap()
-        } else {
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter("FictionBook", &["fb2"])
-                .set_file_name(if mode == 2 { "copy.fb2" } else { &self.name })
-                .save_file()
-            else {
-                return Ok(());
-            };
-            path
-        };
-        if mode == 2 && path.exists() {
-            return Err("Для копии укажите новое имя".into());
+        if let Some(done) = self.save_job(mode).run()? {
+            self.saved(done);
         }
-        if let Err(e) = roxmltree::Document::parse(&self.xml) {
-            self.report = e.to_string();
-            return Err(format!(
-                "{}\nНекорректный XML. {e}\nИсправьте синтаксис в режиме «Код».",
-                path.display()
-            ));
-        }
-        if self.path.as_ref() == Some(&path) {
-            let old = std::fs::read(&path).map_err(|e| {
-                format!(
-                    "{}\nНе удалось проверить исходный файл. {e}\nСохраните под другим именем.",
-                    path.display()
-                )
-            })?;
-            if fingerprint(&prefs::decode(&old)?.0) != self.stamp {
-                return Err(format!(
-                    "{}\nФайл изменён извне. Используйте «Сохранить как…».",
-                    path.display()
-                ));
-            }
-        }
-        let charset = if self.prefs.original && !self.encoding.is_empty() {
-            self.encoding.clone()
-        } else {
-            self.prefs.charset.clone()
-        };
-        let (output, bytes) = prefs::encode(&self.xml, &charset)?;
-        write_bytes(&path,&bytes,mode==2).map_err(|e|format!("{}\nОшибка записи. {e}\nПроверьте доступ к папке, свободное место и не занят ли файл другой программой. Попробуйте Shift+F2.",path.display()))?;
-        if mode != 2 {
-            self.encoding = charset;
-            self.stamp = fingerprint(&output);
-            self.name = path.file_name().unwrap().to_string_lossy().into_owned();
-            self.path = Some(path.clone());
-            self.discard_draft();
-            self.dirty = false;
-        }
-        self.message = format!("Сохранено в {}", path.display());
         Ok(())
     }
 }
@@ -377,13 +379,24 @@ impl eframe::App for Editor {
         });
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.restore_arrows(ctx);
-        self.backup(ctx);
+        if self.manual_save.is_some() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            self.save_overlay(ctx);
+            // Пока открыто модальное окно, клавиши не должны попасть в книгу.
+            ctx.input_mut(|input| input.events.clear());
+            self.arrows.clear();
+        } else {
+            self.restore_arrows(ctx);
+            self.backup(ctx);
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.remember_cursor();
         }
-        if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
-            if confirm() {
+        if self.manual_save.is_none() && self.dirty && ctx.input(|i| i.viewport().close_requested())
+        {
+            if self.confirm_save() {
                 self.discard_draft();
                 return;
             }
@@ -483,21 +496,8 @@ impl eframe::App for Editor {
                 self.message = e;
             }
         } else if loaded && save {
-            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.save()))
-                .unwrap_or_else(|_| {
-                    Err(format!(
-                        "Внутренняя ошибка сохранения. Журнал в {}",
-                        recovery().display()
-                    ))
-                })
-            {
-                rfd::MessageDialog::new()
-                    .set_title("Не удалось сохранить книгу")
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_description(&e)
-                    .show();
-                self.message = e;
-            }
+            self.manual_save = Some(saving::State::Ask(self.save_mode));
+            ctx.request_repaint();
         } else if loaded && current != view {
             if self.code != (view == 2) {
                 if let Err(e) = self.switch() {
@@ -529,7 +529,7 @@ impl eframe::App for Editor {
                     }
                     if ui
                         .small_button(format!("{}%", 100 + self.zoom))
-                        .on_hover_text("Сбросить масштаб • Ctrl+0")
+                        .hint_above("Сбросить масштаб • Ctrl+0")
                         .clicked()
                     {
                         self.zoom = 0;
@@ -555,6 +555,7 @@ impl eframe::App for Editor {
             });
         }
         self.marker_ui(ctx);
+        self.review_tables(ctx);
         let scale = (100 + self.zoom.clamp(-50, 200)) as f32 / 100. * self.prefs.size as f32 / 12.;
         if !self.report.is_empty() {
             TopBottomPanel::bottom("validation")
@@ -572,7 +573,7 @@ impl eframe::App for Editor {
                         for line in self.report.lines() {
                             if ui
                                 .add(Label::new(line).sense(Sense::click()).wrap())
-                                .on_hover_text("Двойной щелчок — перейти в XML")
+                                .hint_above("Двойной щелчок — перейти в XML")
                                 .double_clicked()
                             {
                                 pos = nav::diagnostic(line, &self.xml);
@@ -591,6 +592,8 @@ impl eframe::App for Editor {
             self.search_bar(ctx);
         }
         self.extras(ctx);
+        self.picture_picker(ctx);
+        self.attachments_ui(ctx);
         self.id_dialog(ctx);
         if !self.hidden {
             jump = self.tree_panel(ctx);
@@ -625,6 +628,7 @@ impl eframe::App for Editor {
                 return;
             }
             ScrollArea::new([self.code && !self.prefs.wrap, true])
+                .animated(self.code || self.description)
                 .id_salt((&self.name, self.code, self.description))
                 .show(ui, |ui| {
                     if self.code {
@@ -632,6 +636,7 @@ impl eframe::App for Editor {
                     } else if self.description {
                         self.metadata(ui);
                     } else {
+                        self.page_fields(ui);
                         self.body(ui, scale, jump);
                     }
                 });
@@ -923,8 +928,8 @@ mod acceptance {
         e.sel.index = 2;
         e.command("Автор").unwrap();
         assert!(e.xml.contains("<text-author>Автор</text-author>"));
-        e.command("Добавить автора").unwrap();
-        assert!(e.xml.contains("<text-author/>"));
+        assert!(e.command("Добавить автора").is_err());
+        assert_eq!(e.xml.matches("<text-author").count(), 1);
         let xml = e.xml.replace("<section>", "<section><section>").replace(
             "</section>",
             "</section><section><p>Далее</p></section></section>",
@@ -967,4 +972,28 @@ mod acceptance {
             });
         }
     }
+}
+
+#[test]
+fn save_prompt_outcomes() {
+    use rfd::MessageDialogResult::{Cancel, No, Yes};
+    let mut e = Editor::default();
+    e.new_book();
+    assert!(!e.resolve_save(Cancel).unwrap());
+    assert!(e.resolve_save(No).unwrap());
+    assert!(e.dirty);
+    let path = std::env::temp_dir().join(format!("fb2-confirm-{}.fb2", std::process::id()));
+    write_book(&path, &e.xml, true).unwrap();
+    e.path = Some(path.clone());
+    e.stamp = fingerprint(&e.xml);
+    e.blocks[1].rich.insert_text("Тест", 0);
+    assert!(e.resolve_save(Yes).unwrap());
+    assert!(!e.dirty);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Тест"));
+    e.dirty = true;
+    std::fs::write(&path, "external").unwrap();
+    assert!(e.resolve_save(Yes).is_err());
+    assert!(e.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    std::fs::remove_file(path).unwrap();
 }

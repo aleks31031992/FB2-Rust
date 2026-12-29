@@ -2,6 +2,12 @@ use super::*;
 use eframe::egui::text::LayoutJob;
 use std::ops::Range;
 
+#[derive(Default)]
+pub struct LayoutCache {
+    key: (usize, u32, u32, bool, bool, String),
+    heights: Vec<f32>,
+}
+
 #[derive(Default, Clone)]
 pub struct Selection {
     pub index: usize,
@@ -59,7 +65,7 @@ pub fn configure(ctx: &Context, p: &prefs::Prefs) {
     ctx.set_fonts(fonts);
 }
 
-fn edit(
+pub(super) fn edit(
     ui: &mut Ui,
     r: &mut Rich,
     id: Id,
@@ -70,13 +76,12 @@ fn edit(
     cell: Option<(usize, usize)>,
 ) -> Response {
     let title = kind.starts_with("Заголовок");
-    let quote = matches!(kind, "Цитата" | "Эпиграф" | "Автор");
+    let dark = ui.visuals().dark_mode;
     let emphasis = title || kind == "Подзаголовок" || kind == "Шапка";
     let size = scale
         * match kind {
-            "Заголовок" => 29.,
-            "Заголовок секции" => 24.,
-            "Подзаголовок" => 21.,
+            "Заголовок" | "Заголовок секции" => 23.4,
+            "Эпиграф" => 17.1,
             "Ячейка" | "Шапка" => 16.,
             _ => 18.,
         };
@@ -105,6 +110,18 @@ fn edit(
             };
             let color = if has("a") {
                 ui.visuals().hyperlink_color
+            } else if !dark && cell.is_none() {
+                match kind {
+                    "Цитата" => Color32::from_rgb(122, 92, 0),
+                    "Эпиграф" => Color32::from_rgb(73, 0, 153),
+                    "Автор" => Color32::from_rgb(210, 42, 42),
+                    "Стих" => Color32::from_rgb(0, 128, 0),
+                    "Аннотация" => Color32::from_gray(122),
+                    "История" => Color32::from_rgb(80, 80, 0),
+                    "Подзаголовок" => Color32::from_gray(85),
+                    _ if title => Color32::WHITE,
+                    _ => ui.visuals().text_color(),
+                }
             } else if title || kind == "Подзаголовок" {
                 ui.visuals().strong_text_color()
             } else {
@@ -112,10 +129,16 @@ fn edit(
             };
             job.append(
                 part,
-                0.,
+                if start == 0
+                    && matches!(kind, "Текст" | "Цитата" | "Стих" | "Аннотация" | "История")
+                {
+                    (3. * size).min(width * 0.25)
+                } else {
+                    0.
+                },
                 TextFormat {
                     font_id: FontId::new(if small { size * 0.72 } else { size }, family),
-                    italics: quote || has("emphasis"),
+                    italics: has("emphasis"),
                     color,
                     underline: if has("a") {
                         Stroke::new(1_f32, color)
@@ -148,23 +171,30 @@ fn edit(
         }
         ui.fonts(|f| f.layout_job(job))
     };
-    let align = if r.open.contains("align=\"center\"") || title {
+    let align = if r.open.contains("align=\"center\"") || title || kind == "Подзаголовок"
+    {
         Align::Center
-    } else if r.open.contains("align=\"right\"") || kind == "Автор" {
+    } else if r.open.contains("align=\"right\"") || matches!(kind, "Автор" | "Эпиграф")
+    {
         Align::RIGHT
     } else {
         Align::LEFT
     };
     let out = TextEdit::multiline(r)
         .id(id)
-        .hint_text("¶  Пустой абзац")
+        .margin(if cell.is_some() {
+            Margin::symmetric(4, 2)
+        } else {
+            Margin::ZERO
+        })
         .frame(false)
         .desired_rows(1)
         .horizontal_align(align)
         .desired_width(f32::INFINITY)
         .layouter(&mut layout)
         .show(ui);
-    nav::scroll(ui, &out);
+    nav::scroll(ui, &out, cell.is_some());
+    selection::register(ui, &out, r, index, cell);
     if let Some(c) = out.cursor_range {
         let row = c.primary.rcursor.row;
         ui.data_mut(|d| {
@@ -189,12 +219,74 @@ fn edit(
         .last()
         .map_or(0, |x| x.char_count_excluding_newline());
     ui.data_mut(|d| d.insert_temp(id.with("lines"), (first, last)));
-    if out.response.has_focus() || out.response.clicked() {
+    // TextEdit starts a new selection on any mouse press, including the menu button.
+    if sel.index == index
+        && sel.cell == cell
+        && !sel.range.is_empty()
+        && out.response.hovered()
+        && ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released())
+    {
+        let mut state = out.state.clone();
+        state
+            .cursor
+            .set_char_range(Some(nav::chars(&r.text, sel.range.clone())));
+        state.store(ui.ctx(), id);
+    } else if out.response.has_focus() || out.response.clicked() {
         *sel = Selection {
             index,
             cell,
             range: nav::capture(ui, &out, &r.text),
         };
+    }
+    let spans_here = cell.is_none()
+        && ui.data(|d| {
+            d.get_temp::<Option<(usize, usize)>>(Id::new("context-span"))
+                .flatten()
+                .is_some_and(|(a, b)| a <= index && index <= b)
+        });
+    if index != usize::MAX
+        && (spans_here || (sel.index == index && sel.cell == cell && !sel.range.is_empty()))
+    {
+        out.response.context_menu(|ui| {
+            for (label, key) in [
+                ("Отменить", "Ctrl+Z"),
+                ("Повторить", "Ctrl+Y"),
+                ("", ""),
+                ("Вырезать", "Ctrl+X"),
+                ("Копировать", "Ctrl+C"),
+                ("Вставить", "Ctrl+V"),
+                ("Удалить", "Del"),
+                ("", ""),
+                ("Полужирный", "Ctrl+B"),
+                ("Курсив", "Ctrl+I"),
+                ("Зачёркнутый", ""),
+                ("Верхний индекс", ""),
+                ("Нижний индекс", ""),
+                ("Код", ""),
+                ("Снять форматирование", ""),
+                ("", ""),
+                ("Стихи", "Ctrl+P"),
+                ("Цитата", "Alt+C"),
+                ("Эпиграф", "Ctrl+N"),
+                ("Преобразовать в абзацы", ""),
+                ("", ""),
+                ("Ссылка…", "Ctrl+L"),
+                ("Сноска…", "Ctrl+W"),
+                ("Убрать ссылку", "Ctrl+U"),
+                ("", ""),
+                ("Найти", "Ctrl+F"),
+                ("Заменить…", "Ctrl+H"),
+            ] {
+                if label.is_empty() {
+                    ui.separator();
+                    continue;
+                }
+                if ui.add(Button::new(label).shortcut_text(key)).clicked() {
+                    ui.data_mut(|d| d.insert_temp(Id::new("book-context"), label.to_owned()));
+                    ui.close_menu();
+                }
+            }
+        });
     }
     out.response
 }
@@ -242,6 +334,7 @@ fn table(
     for h in heights {
         ys.push(ys.last().unwrap() + h);
     }
+    let mut reveal = None;
     ScrollArea::horizontal()
         .id_salt(("table", i))
         .show(ui, |ui| {
@@ -256,7 +349,9 @@ fn table(
                         vec2(width * c.span("colspan") as f32, ys[end] - ys[y]),
                     );
                     let id = Id::new(("cell", version, i, y, j));
-                    if !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
+                    if ui.data(|d| d.get_temp::<(usize, bool)>(id.with("scroll")).is_some()) {
+                        reveal = Some(rect);
+                    } else if !ui.is_rect_visible(rect) && !ui.memory(|m| m.has_focus(id)) {
                         continue;
                     }
                     let head = c.close.ends_with("th>");
@@ -357,6 +452,17 @@ fn table(
                 }
             }
         });
+    // Horizontal table scrolling consumes the inner target. Forward its row to the book.
+    if let Some(rect) = reveal {
+        if let Some(caret) = ui.data_mut(|d| {
+            d.remove_temp::<Option<Rect>>(Id::new("table-caret"))
+                .flatten()
+        }) {
+            ui.scroll_to_rect_animation(caret, Some(Align::Center), style::ScrollAnimation::none());
+        } else if !ui.clip_rect().contains_rect(rect) {
+            ui.scroll_to_rect_animation(rect, None, style::ScrollAnimation::none());
+        }
+    }
     if let Some((y, j)) = target {
         if anchor.is_some_and(|a| a != (i, y, j)) {
             ui.memory_mut(|m| m.request_focus(Id::new(("cell", version, i, y, j))));
@@ -372,6 +478,22 @@ fn table(
 }
 impl Editor {
     pub fn body(&mut self, ui: &mut Ui, scale: f32, jump: Option<usize>) {
+        ui.data_mut(|d| {
+            d.insert_temp(
+                Id::new("context-span"),
+                self.span_bounds().map(|(a, b)| (a.0, b.0)),
+            )
+        });
+        let page = ui.input_mut(|input| {
+            if input.consume_key(Modifiers::NONE, Key::PageDown) {
+                -1.
+            } else if input.consume_key(Modifiers::NONE, Key::PageUp) {
+                1.
+            } else {
+                0.
+            }
+        });
+
         let mut previous = None;
         let editing = ui.input(|i| {
             i.events.iter().any(|e| {
@@ -390,124 +512,322 @@ impl Editor {
             previous = self.selected().map(|r| (sel, r.clone()));
         }
         let mut modified = false;
+        let mut missing = None;
+        let key = (
+            self.version,
+            ui.available_width().to_bits(),
+            scale.to_bits(),
+            self.prefs.block_labels,
+            self.extra.lite,
+            self.prefs.body.clone(),
+        );
+        let cache = &mut self.layout_cache;
+        if cache.key != key || cache.heights.len() != self.blocks.len() {
+            cache.key = key;
+            cache.heights = vec![0.; self.blocks.len()];
+        }
+        let visible = ui.clip_rect().expand(80.);
+        let mut previous_sections: &[usize] = &[];
+        let mut previous_group = None;
         for (i, b) in self.blocks.iter_mut().enumerate() {
-            let depth = b.depth.min(12);
-            let area =
-                Frame::new()
-                    .inner_margin(Margin {
-                        left: (depth * 6 + 5) as i8,
-                        ..Default::default()
-                    })
-                    .show(ui, |ui| {
-                        for img in &b.images {
-                            let response = self.extra.picture(ui, &self.xml, img);
-                            if response.clone().interact(Sense::click()).clicked() {
-                                self.sel = Selection {
-                                    index: i,
-                                    ..Default::default()
-                                };
-                                self.anchor = None;
-                            }
-                            if jump == Some(i) {
-                                response.scroll_to_me(Some(Align::TOP));
+            let depth = b
+                .depth
+                .min(12)
+                .min((ui.available_width() * 0.25 / (10. * scale)) as usize)
+                .min((115. / (10. * scale)) as usize);
+            let group = match b.kind.as_str() {
+                "Таблица" => Some(6),
+                "Рисунок" => Some(7),
+                "Стих" => Some(8),
+                "Подзаголовок" => Some(5),
+                _ => match b.parent.as_str() {
+                    "title" => Some(4),
+                    "cite" => Some(9),
+                    "epigraph" => Some(10),
+                    "annotation" => Some(11),
+                    _ => None,
+                },
+            }
+            .map(|k| self.prefs.guide(k));
+            let height = cache.heights[i];
+            let y = ui.cursor().top();
+            if height > 0.
+                && i != self.sel.index
+                && jump != Some(i)
+                && (y + height < visible.top() || y > visible.bottom())
+            {
+                ui.add_space(height);
+                previous_sections = &b.sections;
+                previous_group = group.map(|color| (b.group_id, color));
+                continue;
+            }
+            let caption = match b.kind.as_str() {
+                "Таблица" => Some("таблица"),
+                "Рисунок" => Some("рисунок"),
+                "Стих" => Some("строфа"),
+                "Подзаголовок" => Some("подзаголовок"),
+                _ => match b.parent.as_str() {
+                    "title" => Some("заголовок"),
+                    "cite" => Some("цитата"),
+                    "annotation" => Some("аннотация"),
+                    "epigraph" => Some("эпиграф"),
+                    _ => None,
+                },
+            };
+            let area = Frame::new()
+                .inner_margin(Margin {
+                    left: (depth as f32 * 10. * scale + 12.) as i8,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    if self.prefs.block_labels
+                        && previous_group != group.map(|color| (b.group_id, color))
+                    {
+                        if let Some(label) = caption {
+                            let (rect, _) = ui.allocate_exact_size(vec2(1., 10.), Sense::hover());
+                            if ui.is_rect_visible(rect) {
+                                ui.painter().text(
+                                    rect.left_top(),
+                                    Align2::LEFT_TOP,
+                                    label,
+                                    FontId::proportional(10.),
+                                    ui.visuals().weak_text_color(),
+                                );
                             }
                         }
-                        if b.kind == "Рисунок" {
-                            return;
+                    }
+                    for (image, img) in b.images.iter().enumerate() {
+                        let response = self.extra.picture(ui, &self.xml, img);
+                        if response.double_clicked() {
+                            missing = Some((i, image));
                         }
-                        if b.kind == "Интервал" {
-                            let line = ui.horizontal(|ui| {
-                                ui.selectable_label(self.sel.index == i, "¶   Пустая строка")
-                                    .on_hover_text("Delete или Backspace");
-                                ui.separator();
-                            });
-                            if jump == Some(i) {
-                                line.response.scroll_to_me(Some(Align::Center));
-                            }
-                            if line.response.rect.contains(
-                                ui.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)),
-                            ) && ui.input(|i| i.pointer.primary_clicked())
-                            {
-                                self.sel = Selection {
-                                    index: i,
-                                    ..Default::default()
-                                };
-                                ui.memory_mut(|m| m.request_focus(Id::new("interval")));
-                            }
-                            return;
-                        }
-                        if b.kind != "Текст" {
-                            ui.add_space(5.);
-                            let color = if ui.visuals().dark_mode {
-                                Color32::from_rgb(116, 187, 209)
-                            } else {
-                                Color32::from_rgb(24, 98, 126)
+                        if response.clicked() || response.double_clicked() {
+                            self.sel = Selection {
+                                index: i,
+                                ..Default::default()
                             };
-                            ui.label(RichText::new(&b.kind).size(11.).color(color));
+                            self.anchor = None;
                         }
-                        if let Some(t) = &mut b.table {
-                            if jump == Some(i) {
-                                ui.scroll_to_cursor(Some(Align::TOP));
-                            }
-                            modified |= table(
-                                ui,
-                                t,
-                                self.version,
-                                i,
-                                scale,
-                                &mut self.sel,
-                                &mut self.anchor,
-                            );
+                        if jump == Some(i) {
+                            response.scroll_to_me(Some(Align::TOP));
+                        }
+                    }
+                    if b.kind == "Рисунок" {
+                        return;
+                    }
+                    if let Some(t) = &mut b.table {
+                        if jump == Some(i) {
+                            ui.scroll_to_cursor(Some(Align::TOP));
+                        }
+                        modified |= table(
+                            ui,
+                            t,
+                            self.version,
+                            i,
+                            scale,
+                            &mut self.sel,
+                            &mut self.anchor,
+                        );
+                    } else {
+                        let kind = if b.kind == "Интервал"
+                            || b.parent == "annotation" && b.kind == "Текст"
+                        {
+                            b.paragraph_kind()
                         } else {
-                            let margin = if matches!(b.kind.as_str(), "Цитата" | "Эпиграф" | "Стих")
-                            {
-                                32
-                            } else {
-                                4
-                            };
-                            let r = Frame::new()
-                                .inner_margin(Margin::symmetric(margin, 0))
-                                .show(ui, |ui| {
-                                    edit(
-                                        ui,
-                                        &mut b.rich,
-                                        Id::new(("p", self.version, i)),
-                                        &b.kind,
-                                        scale,
-                                        &mut self.sel,
-                                        i,
-                                        None,
-                                    )
-                                })
-                                .inner;
-                            modified |= r.changed();
-                            if jump == Some(i) {
-                                r.scroll_to_me(Some(Align::TOP));
+                            &b.kind
+                        };
+                        // Пропорции поля книги из runtime/HTML/CSS/main.css FBE Next.
+                        let em = 18. * scale;
+                        let dark = ui.visuals().dark_mode;
+                        let (left, right, padding, fill) = match kind {
+                            "Заголовок" | "Заголовок секции" => (
+                                0.3,
+                                0.3,
+                                0.3,
+                                Color32::from_gray(if dark { 60 } else { 107 }),
+                            ),
+                            "Подзаголовок" => {
+                                (0., 0., 0.2, Color32::from_gray(if dark { 47 } else { 238 }))
                             }
+                            "Цитата" => (5., 1., 0., Color32::from_rgb(255, 252, 245)),
+                            "Эпиграф" => (10., 2., 0., Color32::from_rgb(248, 243, 255)),
+                            "Автор" => (0., 3., 0., Color32::TRANSPARENT),
+                            "Стих" => (10., 0., 0., Color32::from_rgb(214, 251, 228)),
+                            "Аннотация" => (0.5, 0., 0., Color32::from_rgb(248, 248, 248)),
+                            _ => (0., 0., 0., Color32::TRANSPARENT),
+                        };
+                        let width = ui.available_width();
+                        let inset = |n: f32| (em * n).min(width * 0.32) as i8;
+                        let pad = (padding * em) as i8;
+                        let r = Frame::new()
+                            .fill(
+                                if dark
+                                    && matches!(
+                                        kind,
+                                        "Цитата" | "Эпиграф" | "Стих" | "Аннотация" | "История"
+                                    )
+                                {
+                                    Color32::from_gray(37)
+                                } else {
+                                    fill
+                                },
+                            )
+                            .inner_margin(Margin {
+                                left: inset(left),
+                                right: inset(right),
+                                top: pad,
+                                bottom: pad,
+                            })
+                            .show(ui, |ui| {
+                                edit(
+                                    ui,
+                                    &mut b.rich,
+                                    Id::new(("p", self.version, i)),
+                                    kind,
+                                    scale,
+                                    &mut self.sel,
+                                    i,
+                                    None,
+                                )
+                            })
+                            .inner;
+                        if r.changed() {
+                            if b.rich.text.is_empty()
+                                && b.rich.marks.is_empty()
+                                && b.rich.open == format!("<{}p>", b.rich.prefix)
+                                && matches!(
+                                    b.parent.as_str(),
+                                    "section" | "cite" | "epigraph" | "title" | "annotation"
+                                )
+                            {
+                                b.rich.rename("empty-line");
+                            }
+                            b.refresh_line();
+                            modified = true;
                         }
-                    })
-                    .response
-                    .rect;
-            for (k, &section) in b.sections.iter().take(depth).enumerate() {
-                let x = area.left() + 3. + 6. * k as f32;
-                let color = [
-                    Color32::from_rgb(60, 144, 191),
-                    Color32::from_rgb(56, 167, 122),
-                    Color32::from_rgb(183, 125, 66),
-                    Color32::from_rgb(150, 110, 192),
-                ][section % 4];
-                let y = area.top() - ui.spacing().item_spacing.y;
-                ui.painter().line_segment(
-                    [pos2(x, y), pos2(x, area.bottom())],
-                    Stroke::new(if self.sel.index == i { 3. } else { 1.5_f32 }, color),
-                );
-                if b.table.is_some() || b.heading {
+                        if jump == Some(i) {
+                            r.scroll_to_me(Some(Align::TOP));
+                        }
+                    }
+                })
+                .response
+                .rect;
+            cache.heights[i] = ui.cursor().top() - y;
+            let guide = |level: usize, color: Color32, starts: bool| {
+                let x = area.left() + 3. + 10. * scale * level as f32;
+                let top = if starts {
+                    area.top()
+                } else {
+                    area.top() - ui.spacing().item_spacing.y
+                };
+                let stroke = Stroke::new(self.prefs.thickness as f32, color);
+                ui.painter()
+                    .line_segment([pos2(x, top), pos2(x, area.bottom())], stroke);
+                if starts {
                     ui.painter()
-                        .line_segment([pos2(x, y), pos2(x + 5., y)], Stroke::new(1.5_f32, color));
+                        .line_segment([pos2(x, top), pos2(x + 5., top)], stroke);
+                }
+            };
+            if ui.is_rect_visible(area) {
+                if (b.table.is_some() || b.kind == "Рисунок")
+                    && ui.data(|d| {
+                        d.get_temp::<Option<(usize, usize)>>(Id::new("context-span"))
+                            .flatten()
+                            .is_some_and(|(a, z)| a < i && i < z)
+                    })
+                {
+                    ui.painter().rect_filled(
+                        area,
+                        1.,
+                        Color32::from_rgba_unmultiplied(52, 137, 231, 60),
+                    );
+                }
+                for (k, section) in b.sections.iter().take(depth).enumerate() {
+                    guide(
+                        k,
+                        self.prefs.guide(k % 4),
+                        previous_sections.get(k) != Some(section),
+                    );
+                }
+                if let Some(color) = group {
+                    guide(depth, color, previous_group != Some((b.group_id, color)));
                 }
             }
+            previous_sections = &b.sections;
+            previous_group = group.map(|color| (b.group_id, color));
         }
 
+        self.finish_span(ui);
+        if page != 0. {
+            ui.scroll_with_delta(vec2(0., page * ui.clip_rect().height() * 0.9));
+        }
+        if let Some(action) = ui.data_mut(|d| d.remove_temp::<String>(Id::new("book-context"))) {
+            match action.as_str() {
+                "Стихи" | "Цитата" | "Эпиграф" | "Преобразовать в абзацы" => {
+                    self.message = self.command(&action).err().unwrap_or_default()
+                }
+                "Ссылка…" => self.start_link(),
+                "Сноска…" => {
+                    self.start_link();
+                    self.note = true;
+                }
+                "Убрать ссылку" => {
+                    self.message = self.set_link("").err().unwrap_or_default()
+                }
+                "Найти" => self.find.show(0),
+                "Заменить…" => self.find.show(1),
+                "Полужирный" => self.apply("strong"),
+                "Курсив" => self.apply("emphasis"),
+                "Отменить" => self.rollback(false),
+                "Повторить" => self.rollback(true),
+                "Зачёркнутый" => self.apply("strikethrough"),
+                "Верхний индекс" => self.apply("sup"),
+                "Нижний индекс" => self.apply("sub"),
+                "Код" => self.apply("code"),
+                "Снять форматирование" => self.apply("clear"),
+                "Копировать" | "Вырезать" | "Удалить" if self.span_bounds().is_some() =>
+                {
+                    if let Some(text) = self.span_text().filter(|_| action != "Удалить") {
+                        ui.ctx().copy_text(text);
+                    }
+                    if action != "Копировать" {
+                        self.message = self.replace_span("").err().unwrap_or_default();
+                    }
+                }
+                "Вставить" => {
+                    self.go = self.span_bounds().is_none();
+                    ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+                }
+                _ => {
+                    let sel = self.sel.clone();
+                    if let Some(r) = self.selected() {
+                        if let Some(text) = r.text.get(sel.range.clone()) {
+                            if action != "Удалить" {
+                                ui.ctx().copy_text(text.to_owned());
+                            }
+                            if action != "Копировать" {
+                                let from = r.text[..sel.range.start].chars().count();
+                                let to = from + text.chars().count();
+                                let old = r.clone();
+                                r.delete_char_range(from..to);
+                                self.remember(Change::Text(sel.clone(), old));
+                                if let Some(t) = &mut self.blocks[sel.index].table {
+                                    t.changed = true;
+                                }
+                                self.sel.range = sel.range.start..sel.range.start;
+                                self.go = true;
+                                self.dirty = true;
+                                self.find.reset();
+                            }
+                        }
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some((index, image)) = missing {
+            self.choose_picture(index, image);
+        }
         if modified {
             self.find.reset();
             self.dirty = true;
@@ -523,13 +843,17 @@ impl Editor {
         if let Some((y, x)) = self.sel.cell {
             return b.table.as_mut()?.rows.get_mut(y)?.cells.get_mut(x);
         }
-        if b.table.is_some() || matches!(b.kind.as_str(), "Интервал" | "Рисунок") {
+        if b.table.is_some() || b.kind == "Рисунок" {
             None
         } else {
             Some(&mut b.rich)
         }
     }
     pub fn apply(&mut self, tag: &str) {
+        if self.span_bounds().is_some() {
+            self.format_span(tag);
+            return;
+        }
         let mut s = self.sel.clone();
         let Some(r) = self.selected() else { return };
         if s.range.is_empty() {
@@ -552,6 +876,19 @@ impl Editor {
         self.dirty = true;
     }
     pub fn structural(&mut self, cmd: &str) -> Result<(), String> {
+        if cmd == "Стихи"
+            || cmd == "Цитата"
+                && (self.span_bounds().is_some()
+                    || self.blocks.get(self.sel.index).is_some_and(|b| {
+                        matches!(b.parent.as_str(), "section" | "annotation")
+                            && matches!(b.kind.as_str(), "Текст" | "Интервал" | "Аннотация")
+                    }))
+        {
+            return self.wrap_lines(cmd == "Стихи");
+        }
+        if cmd == "Разрезать" {
+            return self.split_container();
+        }
         sync(&mut self.xml, &mut self.blocks);
         let mut xml = self.xml.clone();
         let index = self.sel.index;
@@ -601,65 +938,16 @@ impl Editor {
                     format!("\n{}", t.xml())
                 }
             }
-            "Разрезать" if b.parent == "section" && b.kind == "Текст" => {
-                let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
-                let n = doc
-                    .descendants()
-                    .find(|n| n.is_element() && n.range() == range)
-                    .ok_or("Нет абзаца")?;
-                let sec = n.parent_element().unwrap();
-                let q = xml[sec.range()]
-                    .split(|c: char| c.is_whitespace() || c == '>')
-                    .next()
-                    .unwrap()
-                    .trim_start_matches('<');
-                let start = &xml[sec.range().start..sec.first_child().unwrap().range().start];
-                let mut attrs = start.to_owned();
-                if let Some(a) = sec.attribute_node("id") {
-                    attrs.replace_range(
-                        a.range().start - sec.range().start..a.range().end - sec.range().start,
-                        "",
-                    );
-                }
-                let cut = format!(
-                    "</{q}>
-{attrs}"
-                );
-                let at = self.sel.range.start;
-                if !r.text.is_char_boundary(at) || !self.sel.range.is_empty() {
-                    return Err("Поставьте курсор без выделения".into());
-                }
-                if at == 0 {
-                    if !n.prev_siblings().skip(1).any(|a| {
-                        a.is_element()
-                            && !matches!(
-                                a.tag_name().name(),
-                                "title" | "annotation" | "epigraph" | "image"
-                            )
-                    }) {
-                        return Err("Это уже начало секции".into());
-                    }
-                    format!("{cut}{}", &xml[range.clone()])
-                } else {
-                    if r.marks
-                        .iter()
-                        .any(|m| m.span.is_empty() || m.open.contains("id="))
-                    {
-                        return Err(
-                            "В абзаце есть вложенный объект или ID. Разрежьте перед абзацем."
-                                .into(),
-                        );
-                    }
-                    let mut right = r.clone();
-                    let pos = r.text[..at].chars().count();
-                    r.delete_char_range(pos..r.text.chars().count());
-                    right.delete_char_range(0..pos);
-                    right.set("id", "");
-                    target = index + 1;
-                    format!("{}{cut}{}", r.xml(), right.xml())
-                }
+            "Разбить" if b.kind == "Интервал" => {
+                target += 1;
+                format!("{}\n<{p}empty-line/>", &xml[range.clone()])
             }
-            "Разбить" if b.parent == "section" && b.kind == "Текст" => {
+            "Разбить"
+                if matches!(
+                    b.parent.as_str(),
+                    "section" | "title" | "cite" | "epigraph" | "annotation"
+                ) && r.close == format!("</{p}p>") =>
+            {
                 let mut right = r.clone();
                 let range = self.sel.range.clone();
                 if !r.text.is_char_boundary(range.end) {
@@ -672,6 +960,14 @@ impl Editor {
                 right.delete_char_range(0..end);
                 right.set("id", "");
                 target = index + 1;
+                for part in [&mut r, &mut right] {
+                    if part.text.is_empty()
+                        && part.marks.is_empty()
+                        && part.open == format!("<{p}p>")
+                    {
+                        part.rename("empty-line");
+                    }
+                }
                 format!("{}\n{}", r.xml(), right.xml())
             }
             "Удалить интервал"
@@ -679,9 +975,33 @@ impl Editor {
                     || (b.kind == "Текст"
                         && b.rich.text.is_empty()
                         && b.rich.marks.is_empty()
-                        && !b.rich.open.contains("id=")) =>
+                        && b.rich.open == format!("<{}p>", b.rich.prefix)) =>
             {
                 String::new()
+            }
+            "Склеить строки" => {
+                let next = self.blocks.get(index + 1).ok_or("Нет следующего абзаца")?;
+                if !matches!(
+                    b.kind.as_str(),
+                    "Текст"
+                        | "Заголовок"
+                        | "Заголовок секции"
+                        | "Цитата"
+                        | "Эпиграф"
+                        | "Стих"
+                ) || b.kind != next.kind
+                    || r.close != next.rich.close
+                    || !xml[range.end..next.range.start].trim().is_empty()
+                {
+                    return Err("Строки принадлежат разным блокам".into());
+                }
+                let tag = r.close.trim_start_matches("</");
+                if next.rich.open != format!("<{tag}") {
+                    return Err("У второй строки есть атрибуты. Объединение отменено".into());
+                }
+                range.end = next.range.end;
+                r.append_inline(next.rich.clone());
+                r.xml()
             }
             "Заголовки" => {
                 let next = self
@@ -749,10 +1069,6 @@ impl Editor {
                     }
                 }
                 t.xml()
-            }
-            "Стихи" if b.parent == "section" && b.kind == "Текст" => {
-                r.rename("v");
-                format!("<{p}poem><{p}stanza>{}</{p}stanza></{p}poem>", r.xml())
             }
             "Эпиграф" | "Аннотация" | "Текст" | "Цитата" | "Подзаголовок" | "Заголовок секции"
                 if !matches!(b.kind.as_str(), "Интервал" | "Рисунок") =>
@@ -908,8 +1224,7 @@ impl Editor {
                     self.sel.cell = Some((y, x));
                     break;
                 }
-            } else if j != i && !matches!(self.blocks[j].kind.as_str(), "Рисунок" | "Интервал")
-            {
+            } else if j != i && self.blocks[j].kind != "Рисунок" {
                 self.sel.cell = None;
                 break;
             }
@@ -939,47 +1254,134 @@ impl Editor {
         self.go = true;
         true
     }
-    pub fn tools(&mut self, ui: &mut Ui) {
-        let mut style = None;
-        let mut action = None;
+    // Обработка клавиш может завершиться досрочно, но панель нужна в каждом кадре.
+    fn navigation_keys(&mut self, ui: &mut Ui) -> Option<&'static str> {
         let i = self.sel.index;
         let focused = ui.memory(|m| m.has_focus(Id::new(("p", self.version, i))));
+        let active = ui.memory(|m| m.focused());
+        if active.is_none()
+            || focused
+            || self
+                .sel
+                .cell
+                .is_some_and(|(y, x)| active == Some(Id::new(("cell", self.version, i, y, x))))
+        {
+            let end = ui.input_mut(|input| {
+                if input.consume_key(Modifiers::CTRL, Key::Home) {
+                    Some(false)
+                } else if input.consume_key(Modifiers::CTRL, Key::End) {
+                    Some(true)
+                } else {
+                    None
+                }
+            });
+            if let Some(end) = end {
+                let mut blocks = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.kind != "Рисунок");
+                if let Some((index, b)) = if end {
+                    blocks.next_back()
+                } else {
+                    blocks.next()
+                } {
+                    let cell = b.table.as_ref().and_then(|t| {
+                        let y = if end { t.rows.len().checked_sub(1)? } else { 0 };
+                        Some((
+                            y,
+                            if end {
+                                t.rows.get(y)?.cells.len().checked_sub(1)?
+                            } else {
+                                0
+                            },
+                        ))
+                    });
+                    self.sel = Selection {
+                        index,
+                        cell,
+                        ..Default::default()
+                    };
+                    let at = if end {
+                        self.selected().map_or(0, |r| r.text.len())
+                    } else {
+                        0
+                    };
+                    self.sel.range = at..at;
+                    self.go = true;
+                }
+                return None;
+            }
+        }
         if focused && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
             self.message = self.structural("Разрезать").err().unwrap_or_default();
             self.go = true;
-            return;
+            return None;
         }
         if self.move_vertical(ui) {
-            return;
+            return None;
         }
         if focused && self.sel.range.is_empty() && self.sel.cell.is_none() {
             let at = self.sel.range.start;
-            let before = at == 0 && i > 0 && self.blocks[i - 1].kind == "Интервал";
-            let after = self.blocks.get(i).is_some_and(|b| at == b.rich.text.len())
-                && self.blocks.get(i + 1).is_some_and(|b| b.kind == "Интервал");
-            let neighbor = ui.input_mut(|input| {
-                if before && input.consume_key(Modifiers::NONE, Key::Backspace) {
+            let end = self.blocks.get(i).is_some_and(|b| at == b.rich.text.len());
+            let left = at == 0 && i > 0;
+            let right = end && i + 1 < self.blocks.len();
+            let movement = ui.input_mut(|input| {
+                if left && input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
                     Some(i - 1)
-                } else if after && input.consume_key(Modifiers::NONE, Key::Delete) {
+                } else if right && input.consume_key(Modifiers::NONE, Key::ArrowRight) {
                     Some(i + 1)
                 } else {
                     None
                 }
             });
-            if let Some(j) = neighbor {
-                let mut sel = self.sel.clone();
-                self.sel.index = j;
-                let result = self.structural("Удалить интервал");
-                if result.is_ok() && j < i {
-                    sel.index -= 1;
+            if let Some(j) = movement {
+                let target = &self.blocks[j];
+                if target.table.is_none() && target.kind != "Рисунок" {
+                    let pos = if j < i { target.rich.text.len() } else { 0 };
+                    self.sel.index = j;
+                    self.sel.range = pos..pos;
+                    self.go = true;
                 }
-                self.sel = sel;
-                self.go = true;
-                self.message = result.err().unwrap_or_default();
-                return;
+                return None;
+            }
+            if self.blocks.get(i).is_some_and(|b| b.kind != "Интервал") {
+                let pair = ui.input_mut(|input| {
+                    if left && input.consume_key(Modifiers::NONE, Key::Backspace) {
+                        Some(i - 1)
+                    } else if right && input.consume_key(Modifiers::NONE, Key::Delete) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(first) = pair {
+                    let original = self.sel.clone();
+                    let pos = self.blocks[first].rich.text.len();
+                    let interval = (first..=first + 1).find(|&j| self.blocks[j].kind == "Интервал");
+                    self.sel.index = interval.unwrap_or(first);
+                    let cmd = if interval.is_some() {
+                        "Удалить интервал"
+                    } else {
+                        "Склеить строки"
+                    };
+                    match self.structural(cmd) {
+                        Ok(()) => {
+                            self.sel.index = first;
+                            self.sel.range = pos..pos;
+                            self.message.clear();
+                        }
+                        Err(err) => {
+                            self.sel = original;
+                            self.message = err;
+                        }
+                    }
+                    self.go = true;
+                    return None;
+                }
             }
         }
-        let idle = ui.memory(|m| m.focused().is_none() || m.has_focus(Id::new("interval")));
+        let idle = ui.memory(|m| m.focused().is_none());
         if (focused || idle)
             && self.blocks.get(i).is_some_and(|b| {
                 b.kind == "Интервал"
@@ -987,25 +1389,38 @@ impl Editor {
                         && b.kind == "Текст"
                         && b.rich.text.is_empty()
                         && b.rich.marks.is_empty()
-                        && !b.rich.open.contains("id="))
+                        && b.rich.open == format!("<{}p>", b.rich.prefix))
             })
             && ui.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Delete)
                     || input.consume_key(Modifiers::NONE, Key::Backspace)
             })
         {
-            action = Some("Удалить интервал");
+            return Some("Удалить интервал");
         }
         if focused
             && self.blocks.get(i).is_some_and(|b| {
-                b.kind == "Текст"
-                    && b.parent == "section"
+                matches!(
+                    b.parent.as_str(),
+                    "section" | "title" | "cite" | "epigraph" | "annotation"
+                ) && (b.kind == "Интервал" || b.rich.close == format!("</{}p>", b.rich.prefix))
                     && b.rich.marks.iter().all(|m| !m.span.is_empty())
             })
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
         {
-            action = Some("Разбить");
+            return Some("Разбить");
         }
+        None
+    }
+
+    pub fn tools(&mut self, ui: &mut Ui) {
+        let mut action = if self.span_keys(ui) {
+            None
+        } else {
+            self.navigation_keys(ui)
+        };
+        let mut style = None;
+        let i = self.sel.index;
         ui.input_mut(|i| {
             if i.consume_key(Modifiers::CTRL, Key::B) {
                 style = Some("strong");
@@ -1056,11 +1471,7 @@ impl Editor {
                     style = Some(tag);
                 }
             }
-            if ui
-                .button("Tx")
-                .on_hover_text("Снять форматирование")
-                .clicked()
-            {
+            if ui.button("Tx").hint_above("Снять форматирование").clicked() {
                 style = Some("clear");
             }
             ui.separator();
@@ -1077,51 +1488,87 @@ impl Editor {
             if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
                 self.start_link();
             }
-            if self.blocks.get(i).is_some_and(|b| b.heading)
-                && ui.button("Соединить заголовки").clicked()
+            if ui
+                .add_enabled(
+                    self.blocks.get(i).is_some_and(|b| b.heading),
+                    Button::new("Соединить заголовки"),
+                )
+                .clicked()
             {
                 action = Some("Заголовки");
             }
             if ui
                 .button("¶ +")
-                .on_hover_text("Добавить абзац после блока")
+                .hint_above("Добавить абзац после блока")
                 .clicked()
             {
                 action = Some("Абзац");
             }
-            if self.panels[2] {
-                return;
-            }
-            let sel = self.sel.range.clone();
-            let (id, href) = self
-                .selected()
-                .map(|r| (r.id_value(), r.href(sel)))
-                .unwrap_or_default();
-            ui.separator();
-            ui.label("ID");
-            if ui
-                .add_sized(
-                    [108., 21.],
-                    Button::new(id.as_deref().unwrap_or("—")).truncate(),
-                )
-                .on_hover_text("Изменить ID абзаца или ячейки")
-                .clicked()
-                && self.selected().is_some()
-            {
-                self.id_edit = Some(id.unwrap_or_default());
-            }
-            ui.label("Ссылка");
-            if ui
-                .add_sized(
-                    [160., 21.],
-                    Button::new(href.as_deref().unwrap_or("Добавить…")).truncate(),
-                )
-                .on_hover_text(href.as_deref().unwrap_or("Ctrl+K"))
-                .clicked()
-            {
-                self.start_link();
-            }
         });
+        if !self.extra.hide {
+            ui.horizontal_wrapped(|ui| {
+                ui.menu_button("Свойства ▾", |ui| {
+                    ui.set_width(300.);
+                    ScrollArea::vertical()
+                        .max_height(380.)
+                        .show(ui, |ui| self.properties(ui));
+                });
+                ui.label(&kind);
+                let images = self
+                    .blocks
+                    .get(i)
+                    .map(|b| b.images.clone())
+                    .unwrap_or_default();
+                for (image, href) in images.iter().enumerate() {
+                    if ui
+                        .add_sized(
+                            [174., 22.],
+                            Button::new(if href.is_empty() {
+                                "Выбрать рисунок…"
+                            } else {
+                                href
+                            })
+                            .truncate(),
+                        )
+                        .clicked()
+                    {
+                        self.choose_picture(i, image);
+                    }
+                }
+                if self.panels[2] || kind == "Рисунок" {
+                    return;
+                }
+                let sel = self.sel.range.clone();
+                let (id, href) = self
+                    .selected()
+                    .map(|r| (r.id_value(), r.href(sel)))
+                    .unwrap_or_default();
+                ui.separator();
+                ui.label("ID");
+                if ui
+                    .add_sized(
+                        [108., 21.],
+                        Button::new(id.as_deref().unwrap_or("—")).truncate(),
+                    )
+                    .hint_above("Изменить ID абзаца или ячейки")
+                    .clicked()
+                    && self.selected().is_some()
+                {
+                    self.id_edit = Some(id.unwrap_or_default());
+                }
+                ui.label("Ссылка");
+                if ui
+                    .add_sized(
+                        [160., 21.],
+                        Button::new(href.as_deref().unwrap_or("Добавить…")).truncate(),
+                    )
+                    .hint_above(href.as_deref().unwrap_or("Ctrl+K"))
+                    .clicked()
+                {
+                    self.start_link();
+                }
+            });
+        }
         if !self.panels[3] && self.sel.cell.is_some() {
             ui.horizontal_wrapped(|ui| {
                 for (n, title) in [
@@ -1146,7 +1593,7 @@ impl Editor {
                 for label in ["Объединить", "Разделить"] {
                     if ui
                         .button(label)
-                        .on_hover_text("Протяните мышью или Shift + щелчок")
+                        .hint_above("Протяните мышью или Shift + щелчок")
                         .clicked()
                     {
                         action = Some(label);
@@ -1182,7 +1629,12 @@ impl Editor {
                 return;
             }
             self.message = self.structural(cmd).err().unwrap_or_default();
-            if self.message.is_empty() && matches!(cmd, "Абзац" | "Разбить") {
+            if self.message.is_empty()
+                && matches!(
+                    cmd,
+                    "Абзац" | "Разбить" | "Пустая строка" | "Удалить интервал"
+                )
+            {
                 let id = Id::new(("p", self.version, self.sel.index));
                 let mut state = text_edit::TextEditState::default();
                 state
@@ -1234,6 +1686,8 @@ impl Editor {
                 self.blocks = blocks;
                 self.info = description(&xml);
                 self.covers = extras::covers(&xml);
+                self.extra.cache.clear();
+                self.extra.image_info.clear();
                 self.anchor = None;
                 self.sel = Default::default();
                 Change::Document(std::mem::replace(&mut self.xml, xml))
@@ -1243,6 +1697,9 @@ impl Editor {
                 let Some(r) = self.selected() else { return };
                 prev.changed = true;
                 let old = std::mem::replace(r, prev);
+                if sel.cell.is_none() {
+                    self.blocks[sel.index].refresh_line();
+                }
                 if let Some(t) = &mut self.blocks[sel.index].table {
                     t.changed = true;
                 }
@@ -1485,16 +1942,327 @@ fn keyboard_across_paragraphs() {
 }
 
 #[test]
-fn scrolling_cost(){
-let mut e=Editor::default();e.new_book();
-e.xml=e.xml.replace("<p></p>",&"<p>Строка для замера прокрутки. <strong>Выделение</strong> и обычный текст.</p>".repeat(3000));e.blocks=parse(&e.xml).unwrap();
-let ctx=Context::default();fonts(&ctx);
-let mut elapsed=0;
-for i in 0..11{
-let now=std::time::Instant::now();
-let _=ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(920.,680.))),..Default::default()},|ctx|{CentralPanel::default().show(ctx,|ui|{
-ScrollArea::vertical().vertical_scroll_offset(i as f32 *180.).show(ui,|ui|e.body(ui,1.,None));});});
-if i>0{elapsed+=now.elapsed().as_micros();}
+fn scrolling_cost() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace(
+        "<p></p>",
+        &"<p>Строка для замера прокрутки. <strong>Выделение</strong> и обычный текст.</p>"
+            .repeat(3000),
+    );
+    e.blocks = parse(&e.xml).unwrap();
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut elapsed = 0;
+    for i in 0..11 {
+        let now = std::time::Instant::now();
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 680.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical()
+                        .vertical_scroll_offset(i as f32 * 180.)
+                        .show(ui, |ui| e.body(ui, 1., None));
+                });
+            },
+        );
+        if i > 0 {
+            elapsed += now.elapsed().as_micros();
+        }
+    }
+    println!("3000 paragraphs, mean {} us", elapsed / 10);
 }
-println!("3000 paragraphs, mean {} us",elapsed/10);
+
+#[test]
+fn blank_line_input_and_history() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.sel.index = 1;
+    e.structural("Пустая строка").unwrap();
+    let ctx = Context::default();
+    fonts(&ctx);
+    let id = Id::new(("p", e.version, 2usize));
+    e.sel.index = 1;
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| e.body(ui, 1., None));
+    });
+    let pos = ctx.read_response(id).unwrap().rect.center();
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(pos), click(true)],
+        vec![click(false)],
+        vec![Event::Text("Привет".into())],
+    ] {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                e.navigate(ctx);
+                CentralPanel::default().show(ctx, |ui| e.body(ui, 1., None));
+            },
+        );
+    }
+    sync(&mut e.xml, &mut e.blocks);
+    assert!(e.xml.contains("<p>Привет</p>"));
+    e.rollback(false);
+    sync(&mut e.xml, &mut e.blocks);
+    assert!(e.xml.contains("<empty-line/>"));
+    assert_eq!(e.blocks[2].kind, "Интервал");
+    e.rollback(true);
+    sync(&mut e.xml, &mut e.blocks);
+    assert!(e.xml.contains("<p>Привет</p>"));
+    e.sel.range = 12..12;
+    e.structural("Разбить").unwrap();
+    assert_eq!(e.blocks[3].kind, "Интервал");
+    e.structural("Разбить").unwrap();
+    assert_eq!(e.xml.matches("<empty-line/>").count(), 2);
+}
+
+#[test]
+fn join_preserves_inline_and_protects_id() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace(
+        "<p></p>",
+        r#"<p>А</p><p><strong>Б</strong></p><p id="c">В</p>"#,
+    );
+    e.blocks = parse(&e.xml).unwrap();
+    e.sel.index = 1;
+    e.structural("Склеить строки").unwrap();
+    assert!(e.xml.contains("<p>А<strong>Б</strong></p>"));
+    assert!(e.structural("Склеить строки").is_err());
+    e.rollback(false);
+    assert_eq!(e.blocks[2].rich.text, "Б");
+}
+
+#[test]
+fn selected_paragraph_becomes_section_title() {
+    let mut e = Editor::default();
+    e.new_book();
+    let paragraph = r#"<p id="heading"><strong>Новая</strong> глава</p>"#;
+    e.xml = e
+        .xml
+        .replace("<section>", r#"<section id="first" xml:lang="ru">"#)
+        .replace("<p></p>", &format!("<p>Начало</p>{paragraph}<p>Дальше</p>"));
+    let old = e.xml.clone();
+    e.blocks = parse(&e.xml).unwrap();
+    e.sel.index = 2;
+    e.sel.range = 0..2;
+    e.structural("Разрезать").unwrap();
+    assert!(e.xml.contains("<strong>Н</strong>"));
+    e.rollback(false);
+    e.sel.index = 2;
+    assert_eq!(e.xml, old);
+    e.sel.range = 0..e.blocks[2].rich.text.len();
+    let ctx = Context::default();
+    fonts(&ctx);
+    e.go = true;
+    let modifiers = Modifiers::SHIFT;
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for events in [vec![], vec![enter]] {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                TopBottomPanel::top("bar").show(ctx, |ui| e.tools(ui));
+                e.navigate(ctx);
+                CentralPanel::default().show(ctx, |ui| e.body(ui, 1., None));
+            },
+        );
+    }
+    assert!(e
+        .xml
+        .contains(&format!("<title>{paragraph}</title><p>Дальше</p>")));
+    assert_eq!(e.xml.matches("id=\"first\"").count(), 1);
+    assert_eq!(e.xml.matches("xml:lang=\"ru\"").count(), 2);
+    assert!(e.blocks[e.sel.index].heading);
+    check::validate(&e.xml).unwrap();
+    e.rollback(false);
+    assert_eq!(e.xml, old);
+}
+
+#[test]
+fn visible_caret_does_not_scroll_on_arrows_or_delete() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace("<p></p>", &"<p>Строка</p>".repeat(80));
+    e.blocks = parse(&e.xml).unwrap();
+    let ctx = Context::default();
+    fonts(&ctx);
+    e.sel.index = 13;
+    e.go = true;
+    let mut offset = 0.;
+    for key in [
+        None,
+        None,
+        Some(Key::ArrowDown),
+        None,
+        Some(Key::Backspace),
+        None,
+        Some(Key::ArrowUp),
+        None,
+        Some(Key::End),
+        Some(Key::Delete),
+        None,
+        None,
+    ] {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 500.))),
+            events: key
+                .into_iter()
+                .map(|key| Event::Key {
+                    key,
+                    modifiers: Modifiers::NONE,
+                    pressed: true,
+                    repeat: false,
+                    physical_key: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut e, &ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| {
+            e.restore_arrows(ctx);
+            TopBottomPanel::top("bar").show(ctx, |ui| e.tools(ui));
+            e.navigate(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                offset = ScrollArea::vertical()
+                    .show(ui, |ui| e.body(ui, 1., None))
+                    .state
+                    .offset
+                    .y;
+            });
+        });
+        assert_eq!(offset, 0., "{key:?}");
+    }
+    assert_eq!(e.blocks.len(), 79);
+}
+
+#[test]
+fn scrolled_page_stays_put_during_repeated_keys() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace(
+        "<p></p>",
+        &"<p>Один</p><p><strong>Два</strong></p>".repeat(70),
+    );
+    e.blocks = parse(&e.xml).unwrap();
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut baseline = None;
+    e.sel.index = 35;
+    e.go = true;
+    for (frame, key) in [
+        None,
+        None,
+        None,
+        Some(Key::ArrowDown),
+        Some(Key::ArrowDown),
+        Some(Key::ArrowUp),
+        Some(Key::ArrowUp),
+        Some(Key::End),
+        Some(Key::Delete),
+        Some(Key::Delete),
+        None,
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850., 660.))),
+            events: key
+                .into_iter()
+                .map(|key| Event::Key {
+                    key,
+                    modifiers: Modifiers::NONE,
+                    pressed: true,
+                    repeat: frame == 4 || frame == 9,
+                    physical_key: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut e, &ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| {
+            e.restore_arrows(ctx);
+            TopBottomPanel::top("bar").show(ctx, |ui| e.tools(ui));
+            e.navigate(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                let mut scroll = ScrollArea::vertical();
+                if frame == 0 {
+                    scroll = scroll.vertical_scroll_offset(640.);
+                }
+                let area = scroll.show(ui, |ui| e.body(ui, 1., None));
+                if frame >= 2 {
+                    let pos = (area.inner_rect.top(), area.state.offset.y);
+                    assert!(pos.1 > 0.);
+                    assert_eq!(*baseline.get_or_insert(pos), pos, "frame {frame}: {key:?}");
+                }
+            });
+        });
+    }
+    assert_eq!(e.blocks.len(), 140);
+    assert_eq!(e.blocks[35].rich.text, "Одинва");
+}
+
+#[test]
+fn secondary_click_keeps_selection() {
+    let mut e = Editor::default();
+    e.new_book();
+    let r = &mut e.blocks[1].rich;
+    r.insert_text("Выделенный текст", 0);
+    let ctx = Context::default();
+    fonts(&ctx);
+    let id = Id::new("context-check");
+    let mut sel = Selection {
+        index: 1,
+        cell: None,
+        range: 0..r.text.len(),
+    };
+    let mut pos = Pos2::ZERO;
+    let mut opened = false;
+    for frame in 0..5 {
+        let mut raw = RawInput::default();
+        if frame == 1 {
+            nav::focus(&ctx, id, &r.text, sel.range.clone());
+        }
+        if frame == 2 || frame == 3 {
+            raw.events.push(Event::PointerMoved(pos));
+            raw.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: frame == 2,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let resp = edit(ui, r, id, "Текст", 1., &mut sel, 1, None);
+                pos = resp.rect.left_center() + vec2(12., 0.);
+                opened |= resp.context_menu_opened();
+            });
+        });
+        assert_eq!(sel.range, 0..r.text.len(), "frame {frame}");
+    }
+    assert!(opened);
 }

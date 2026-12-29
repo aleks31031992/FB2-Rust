@@ -6,6 +6,17 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub fn directory() -> PathBuf {
+    let dir = std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name("Scripts");
+    if cfg!(debug_assertions) && !dir.exists() {
+        PathBuf::from("Scripts")
+    } else {
+        dir
+    }
+}
+
 fn project(xml: &str, n: roxmltree::Node) -> Value {
     let raw = &xml[n.range()];
     if !n.is_element() {
@@ -168,15 +179,21 @@ impl Editor {
                 self.message = "Откройте книгу в режиме «Текст»".into();
                 return;
             }
-            if path
-                .file_name()
-                .is_some_and(|n| n == "FBE_marker_editor.js")
-                && std::fs::read_to_string(&path).is_ok_and(|s| {
-                    s.contains("fbe_marker_panel") && s.contains("function chooseMarker")
-                })
-            {
-                self.start_markers();
-                return;
+            let source = std::fs::read(&path).ok();
+            match source.as_deref().map(edition_id) {
+                Some(229232969832498611) => {
+                    self.start_markers();
+                    return;
+                }
+                Some(4049027780126464569) => {
+                    self.start_tables();
+                    return;
+                }
+                Some(15681059705216381656) => {
+                    self.preview_blanks();
+                    return;
+                }
+                _ => {}
             }
             if self.script.running.is_none() {
                 sync(&mut self.xml, &mut self.blocks);
@@ -185,7 +202,7 @@ impl Editor {
                 self.script.case_selection = None;
                 self.script.open = true;
                 self.script.preview = None;
-                if let Some(kind) = std::fs::read(&path).ok().and_then(|b| case_edition(&b)) {
+                if let Some(kind) = source.as_deref().and_then(case_edition) {
                     self.script.case_selection = Some(self.sel.clone());
                     match self.case_preview(kind) {
                         Ok(new) if new != self.xml => {
@@ -233,6 +250,32 @@ impl Editor {
             {
                 Err(e) => s.note = format!("Скрипт не выполнен. Книга не изменена.\n{e}"),
                 Ok((x, m)) => {
+                    if let Some(options) = m
+                        .strip_prefix("@review:")
+                        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                        .filter(|_| x == s.before)
+                    {
+                        s.open = false;
+                        if let Some(stage) =
+                            options["stage"].as_u64().filter(|v| (1..=4).contains(v))
+                        {
+                            self.start_tables();
+                            if let Some(t) = &mut self.tables {
+                                t.stage = stage as usize - 1;
+                            }
+                        } else if let Some(ch) =
+                            options["marker"].as_str().and_then(|s| s.chars().next())
+                        {
+                            self.start_markers();
+                            if let Some(p) = &mut self.markers {
+                                p.to = ch;
+                                p.clear = options["clear"].as_bool().unwrap_or(true);
+                            }
+                        } else {
+                            self.message = "Проверьте параметры скрипта".into();
+                        }
+                        return;
+                    }
                     if x == s.before {
                         s.note = format!("Без изменений\n{m}");
                     } else {
@@ -321,11 +364,13 @@ fn high_level_api() {
 }
 
 // Recognise only the exact legacy editions tested with this adapter.
-fn case_edition(bytes: &[u8]) -> Option<u8> {
-    let id = bytes
+fn edition_id(bytes: &[u8]) -> u64 {
+    bytes
         .iter()
-        .fold(0u64, |h, &b| h.wrapping_mul(131).wrapping_add(b as u64));
-    Some(match id {
+        .fold(0u64, |h, &b| h.wrapping_mul(131).wrapping_add(b as u64))
+}
+fn case_edition(bytes: &[u8]) -> Option<u8> {
+    Some(match edition_id(bytes) {
         3846289415100219334 => 1,
         2235972488447933640 => 2,
         7111149147301694892 => 4,
@@ -445,4 +490,97 @@ fn legacy_js() {
     );
     let (after,_)=execute(xml,r#"function Run(){for(const p of FBE.paragraphs()){if(p.getElementsByTagName("STRONG").length>0&&!p.getElementsByTagName("A").length){p.innerHTML=p.innerHTML.replace("08:20","10:30");}}}"#).unwrap();
     assert!(after.contains("10:30"));
+}
+
+// Адаптация пустые_строки.js. Вставляем только между двумя непустыми
+// соседними p, чтобы повторный запуск не умножал интервалы.
+fn add_blanks(xml: &str, blocks: &[Block]) -> (String, usize, usize) {
+    let mut output = String::with_capacity(xml.len());
+    let mut last = 0;
+    let (mut added, mut existing) = (0, 0);
+    let ordinary =
+        |b: &Block| b.kind == "Текст" && b.parent == "section" && !b.rich.text.trim().is_empty();
+    for pair in blocks.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if !ordinary(a) || !xml[a.range.end..b.range.start].trim().is_empty() {
+            continue;
+        }
+        if ordinary(b) {
+            output.push_str(&xml[last..a.range.end]);
+            // У абзаца может быть своё объявление пространства имён.
+            if !a.rich.prefix.is_empty() || a.rich.open.contains("xmlns") {
+                output.push_str(
+                    r#"<empty-line xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"/>"#,
+                );
+            } else {
+                output.push_str("<empty-line/>");
+            }
+            last = a.range.end;
+            added += 1;
+        } else if b.kind == "Интервал"
+            || (b.kind == "Текст" && b.rich.text.trim().is_empty() && b.images.is_empty())
+        {
+            existing += 1;
+        }
+    }
+    output.push_str(&xml[last..]);
+    (output, added, existing)
+}
+
+impl Editor {
+    pub fn preview_blanks(&mut self) {
+        if self.script.running.is_some() {
+            self.message = "Дождитесь завершения скрипта".into();
+            return;
+        }
+        sync(&mut self.xml, &mut self.blocks);
+        let (xml, added, existing) = add_blanks(&self.xml, &self.blocks);
+        self.script = Runner {
+            before: self.xml.clone(),
+            preview: (added > 0).then_some(xml),
+            note: format!(
+                "Пустые строки между абзацами. Будет добавлено: {added}. Уже есть: {existing}."
+            ),
+            open: true,
+            ..Default::default()
+        };
+    }
+}
+
+#[test]
+fn blank_script_respects_boundaries() {
+    let mut e = Editor::default();
+    e.new_book();
+    let xml = e.xml.replace(
+        "<p></p>",
+        "<p>А</p><p>Б</p><empty-line/><p>В</p><cite><p>Г</p><p>Д</p></cite><p>Е</p>",
+    );
+    let (new, added, existing) = add_blanks(&xml, &parse(&xml).unwrap());
+    assert_eq!((added, existing), (1, 1));
+    assert_eq!(new, xml.replace("<p>Б", "<empty-line/><p>Б"));
+    assert_eq!(add_blanks(&new, &parse(&new).unwrap()).1, 0);
+    check::validate(&new).unwrap();
+}
+
+#[test]
+fn editable_scripts() {
+    let mut e = Editor::default();
+    e.new_book();
+    let xml = e.xml.replace("<p></p>", "<p>А</p><p>Б</p>");
+    let out = execute(&xml, include_str!("../Scripts/Пустые_строки.js"))
+        .unwrap()
+        .0;
+    assert!(out.contains("<empty-line/>"));
+    assert_eq!(
+        execute(&out, include_str!("../Scripts/Пустые_строки.js"))
+            .unwrap()
+            .0,
+        out
+    );
+    for script in [
+        include_str!("../Scripts/Маркеры.js"),
+        include_str!("../Scripts/Таблицы.js"),
+    ] {
+        assert!(execute(&xml, script).unwrap().1.starts_with("@review:"));
+    }
 }

@@ -155,6 +155,8 @@ const document={body:host,get links(){return root.getElementsByTagName("A")},cre
 window.FBE=Object.freeze({
     version:1,
     message:MsgBox,
+    reviewMarkers(marker, clear){MsgBox("@review:"+JSON.stringify({marker,clear}));},
+    reviewTables(stage){MsgBox("@review:"+JSON.stringify({stage}));},
     paragraphs(){return root.getElementsByTagName("P").filter(p=>p.className!=="empty-line");},
     sections(){return root.getElementsByTagName("DIV").filter(n=>n.className==="section");},
     links(){return root.getElementsByTagName("A");},

@@ -6,31 +6,47 @@ use std::path::PathBuf;
 pub struct Extra {
     pub hide: bool,
     pub scripts: bool,
-    roots: BTreeSet<PathBuf>,
+    pub roots: BTreeSet<PathBuf>,
     pub files: BTreeSet<PathBuf>,
     loaded: bool,
-    pub folder: PathBuf,
     pub image_info: HashMap<String, (u32, u32, String, usize)>,
     pub cache: HashMap<String, Option<TextureHandle>>,
     pub lite: bool,
     pub pins: BTreeSet<PathBuf>,
     link: bool,
     url: String,
+    note_text: String,
+    link_error: String,
     filter: String,
 }
-pub fn covers(xml: &str) -> Vec<String> {
+pub fn covers(xml: &str) -> Vec<(usize, String)> {
     let Ok(d) = roxmltree::Document::parse(xml) else {
         return vec![];
     };
-    d.root_element()
+    let mut result = Vec::new();
+    for group in d
+        .root_element()
         .children()
         .filter(|n| n.has_tag_name("description"))
-        .flat_map(|d| d.descendants().filter(|n| n.has_tag_name("image")))
-        .filter_map(|n| {
-            n.attribute(("http://www.w3.org/1999/xlink", "href"))
-                .map(str::to_owned)
-        })
-        .collect()
+        .flat_map(|n| n.children())
+    {
+        let tab = match group.tag_name().name() {
+            "title-info" => 0,
+            "src-title-info" => 1,
+            _ => continue,
+        };
+        for image in group
+            .children()
+            .filter(|n| n.has_tag_name("coverpage"))
+            .flat_map(|n| n.children())
+            .filter(|n| n.has_tag_name("image"))
+        {
+            if let Some(id) = image.attribute(("http://www.w3.org/1999/xlink", "href")) {
+                result.push((tab, id.to_string()));
+            }
+        }
+    }
+    result
 }
 fn config() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
@@ -100,9 +116,26 @@ fn decode(
     ))
 }
 impl Extra {
-    pub fn reload(&mut self) {
-        self.loaded = false;
+    pub fn script_folders(&self) -> impl Iterator<Item = &std::path::Path> {
+        self.roots
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|p| p.is_dir())
+    }
+    pub fn set_sources(&mut self, roots: BTreeSet<PathBuf>) -> Result<(), String> {
+        let path = config().ok_or("Нет папки настроек")?;
+        let data = roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_book(&path, &data, false).map_err(|e| e.to_string())?;
+        self.roots = roots;
         self.files.clear();
+        for p in &self.roots {
+            scan(p, &mut self.files);
+        }
+        Ok(())
     }
     pub fn load_scripts(&mut self) {
         if self.loaded {
@@ -117,9 +150,6 @@ impl Extra {
                 self.pins.extend(data.lines().map(PathBuf::from));
             }
         }
-        if self.folder.is_dir() {
-            scan(&self.folder, &mut self.files);
-        }
         for root in &self.roots {
             scan(root, &mut self.files)
         }
@@ -131,28 +161,58 @@ impl Extra {
         std::mem::take(self)
     }
     pub fn picture(&mut self, ui: &mut Ui, xml: &str, id: &str) -> Response {
-        let r = ui.label(format!("Рисунок   {id}"));
         if self.lite {
-            return r;
+            return ui.label(format!("Рисунок {id} · F5 — показать"));
         }
-        if ui.is_rect_visible(r.rect) && !self.cache.contains_key(id) {
-            if self.cache.len() >= 12 {
-                self.cache.clear();
+        // Размер не зависит от того, успела ли загрузиться текстура.
+        let width = ui.available_width();
+        let size = vec2(width, (width * 0.44).clamp(128., 320.));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        if !self.cache.contains_key(id) {
+            if self.cache.len() >= 24 {
+                if let Some(old) = self.cache.keys().next().cloned() {
+                    self.cache.remove(&old);
+                }
             }
             let texture = decode(xml, id, &mut self.image_info)
                 .map(|im| ui.ctx().load_texture(id, im, TextureOptions::LINEAR));
             self.cache.insert(id.into(), texture);
         }
-        match self.cache.get(id) {
-            Some(Some(tex)) => {
-                ui.add(Image::new(tex).max_size(vec2(ui.available_width(), 320.)));
-            }
-            Some(None) => {
-                ui.weak("Нет данных изображения или формат не поддерживается");
-            }
-            None => {}
+        let painter = ui.painter_at(rect);
+        let stroke = Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color);
+        painter.rect_stroke(rect, 3., stroke, StrokeKind::Inside);
+        if let Some(Some(tex)) = self.cache.get(id) {
+            let pixels = tex.size_vec2();
+            let scale = (rect.shrink(5.).size() / pixels).min_elem().clamp(0., 1.);
+            let target = Rect::from_center_size(rect.center(), pixels * scale);
+            painter.image(
+                tex.id(),
+                target,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+            return response.on_hover_text(id);
         }
-        r
+        let center = rect.center();
+        let ink = ui.visuals().weak_text_color();
+        let pen = Stroke::new(2_f32, ink);
+        let icon = Rect::from_center_size(center - vec2(0., 22.), vec2(56., 38.));
+        painter.rect_stroke(icon, 3., pen, StrokeKind::Inside);
+        painter.circle_filled(icon.left_top() + vec2(13., 11.), 4., ink);
+        painter.line_segment([icon.left_bottom(), icon.center()], pen);
+        painter.line_segment([icon.center(), icon.right_bottom()], pen);
+        let help = "Двойной щелчок — выбрать рисунок";
+        painter.text(
+            center + vec2(0., 20.),
+            Align2::CENTER_CENTER,
+            format!("Рисунок недоступен {id}\n{help}"),
+            FontId::proportional(14.),
+            ui.visuals().text_color(),
+        );
+        response
     }
     fn scripts_window(
         &mut self,
@@ -211,23 +271,8 @@ impl Extra {
                         });
                     });
                 if refresh {
-                    self.files.clear();
-                    if self.folder.is_dir() {
-                        scan(&self.folder, &mut self.files);
-                    }
-                    for p in &self.roots {
-                        scan(p, &mut self.files)
-                    }
-                    if let Some(path) = config() {
-                        let data = self
-                            .roots
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if let Err(e) = std::fs::write(path, data) {
-                            *message = e.to_string();
-                        }
+                    if let Err(e) = self.set_sources(self.roots.clone()) {
+                        *message = e;
                     }
                 }
                 ui.separator();
@@ -268,6 +313,7 @@ impl Extra {
                                     if ui.small_button("Запустить").clicked() {
                                         *launch = Some(p.clone());
                                     }
+                                    ui.add(bar::script_icon(ui, p, false));
                                     ui.label(p.file_name().unwrap().to_string_lossy())
                                         .on_hover_text(p.display().to_string());
                                 });
@@ -283,13 +329,20 @@ impl Editor {
         self.note = false;
         let s = self.sel.range.clone();
         let Some(r) = self.selected() else { return };
+        let note = r.is_note(s.clone());
         self.extra.url = r.href(s).unwrap_or_default();
+        self.note = note;
+        self.extra.note_text.clear();
+        self.extra.link_error.clear();
         sync(&mut self.xml, &mut self.blocks);
         self.targets = objects::targets(&self.xml);
         self.target = None;
         self.extra.link = true;
     }
     pub fn set_link(&mut self, url: &str) -> Result<(), String> {
+        if self.span_bounds().is_some() {
+            return Err("Для ссылки выделите текст в одном абзаце".into());
+        }
         let mut sel = self.sel.clone();
         let note = self.note;
         let r = self.selected().ok_or("Выберите абзац")?;
@@ -312,7 +365,7 @@ impl Editor {
         self.extra
             .scripts_window(ctx, &mut self.message, &mut self.script.launch);
         self.scripts_ui(ctx);
-        if !self.extra.hide {
+        if !self.extra.hide && (self.code || self.description) {
             SidePanel::right("props")
                 .default_width(212.)
                 .resizable(true)
@@ -336,12 +389,8 @@ impl Editor {
                             s.matches('\n').count() + 1,
                             s.rsplit('\n').next().unwrap().chars().count() + 1
                         ));
-                    } else if self.description {
-                        ui.label("Описание книги");
                     } else {
-                        ScrollArea::vertical()
-                            .id_salt("props-scroll")
-                            .show(ui, |ui| self.properties(ui));
+                        ui.label("Описание книги");
                     }
                 });
         }
@@ -354,7 +403,38 @@ impl Editor {
                 } else {
                     "Ссылка"
                 });
-                ui.label("Адрес страницы или #идентификатор");
+                ui.checkbox(&mut self.note, "Ссылка на примечание");
+                if self.note {
+                    ui.label("Новое примечание");
+                    ui.add(
+                        TextEdit::multiline(&mut self.extra.note_text)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.extra.note_text.trim().is_empty(),
+                            Button::new("Создать примечание и ссылку"),
+                        )
+                        .clicked()
+                    {
+                        let text = self.extra.note_text.clone();
+                        match self.create_note(&text) {
+                            Ok(()) => {
+                                self.extra.link = false;
+                                return;
+                            }
+                            Err(e) => self.extra.link_error = e,
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Существующее примечание (#идентификатор)");
+                } else {
+                    ui.label("Адрес страницы или #идентификатор");
+                }
+                if !self.extra.link_error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &self.extra.link_error);
+                }
                 ui.text_edit_singleline(&mut self.extra.url);
                 ui.label("Выберите объект. Недостающий ID будет создан при применении.");
                 ScrollArea::vertical().max_height(210.).show_rows(
@@ -387,12 +467,14 @@ impl Editor {
                         } else {
                             String::new()
                         };
-                        if self.note && save && !url.starts_with("#") {
-                            self.message = "Выберите внутреннюю цель сноски".into();
+                        if self.note && save && (!url.starts_with("#") || url.len() == 1) {
+                            self.extra.link_error = "Выберите внутреннюю цель сноски".into();
                             return;
                         }
-                        self.message = self.linked(&url).err().unwrap_or_default();
-                        self.extra.link = false;
+                        match self.linked(&url) {
+                            Ok(()) => self.extra.link = false,
+                            Err(e) => self.extra.link_error = e,
+                        }
                     }
                 });
             });
@@ -441,4 +523,41 @@ fn import_sources() {
     }
     std::fs::remove_dir(root).unwrap();
     assert_eq!(paths.len(), 2);
+}
+
+#[test]
+fn picture_keeps_its_space_and_loads_embedded_data() {
+    let mut data = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::new_rgb8(48, 24)
+        .write_to(&mut data, ::image::ImageFormat::Png)
+        .unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data.into_inner());
+    let xml = format!(
+        r#"<FictionBook><binary id="test.png" content-type="image/png">{encoded}</binary></FictionBook>"#
+    );
+    let ctx = Context::default();
+    let mut extra = Extra::default();
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let before = extra.picture(ui, &xml, "#missing").rect.size();
+            let after = extra.picture(ui, &xml, "#test.png").rect.size();
+            assert_eq!(before, after);
+        });
+    });
+    assert!(matches!(extra.cache.get("#missing"), Some(None)));
+    assert_eq!(extra.cache["#test.png"].as_ref().unwrap().size(), [48, 24]);
+}
+
+#[test]
+fn only_explicit_folders_in_menu() {
+    let mut extra = Extra::default();
+    let dir = std::path::PathBuf::from("Scripts");
+    let file = dir.join("Таблицы.js");
+    extra.files.insert(file.clone());
+    extra.roots.insert(file);
+    assert_eq!(extra.script_folders().count(), 0);
+    extra.roots.insert(dir.clone());
+    assert_eq!(extra.script_folders().collect::<Vec<_>>(), [dir.as_path()]);
+    extra.roots.clear();
+    assert_eq!(extra.script_folders().count(), 0);
 }

@@ -87,6 +87,9 @@ impl Editor {
         Ok(())
     }
     pub fn linked(&mut self, url: &str) -> Result<(), String> {
+        if self.span_bounds().is_some() {
+            return Err("Для ссылки выделите текст в одном абзаце".into());
+        }
         let mut s = self.sel.clone();
         let target = self
             .target
@@ -266,4 +269,140 @@ fn links_and_alignment() {
         ed.structural("Удалить интервал").unwrap();
         assert!(!ed.xml.contains("<empty-line"));
     }
+}
+
+impl Editor {
+    pub fn create_note(&mut self, text: &str) -> Result<(), String> {
+        if self.span_bounds().is_some() || text.trim().is_empty() {
+            return Err("Введите примечание и выберите место ссылки в одном абзаце".into());
+        }
+        sync(&mut self.xml, &mut self.blocks);
+        let mut xml = self.xml.clone();
+        let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
+        let root = doc.root_element();
+        let bodies: Vec<_> = root
+            .children()
+            .filter(|n| {
+                n.has_tag_name("body") && n.tag_name().namespace() == root.tag_name().namespace()
+            })
+            .collect();
+        let notes = bodies.iter().find(|n| n.attribute("name") == Some("notes"));
+        let ids: std::collections::HashSet<_> = doc
+            .descendants()
+            .filter_map(|n| n.attribute("id"))
+            .collect();
+        let mut number = 1 + notes.map_or(0, |n| {
+            n.children().filter(|c| c.has_tag_name("section")).count()
+        });
+        while ids.contains(format!("note{number}").as_str()) {
+            number += 1;
+        }
+        let id = format!("note{number}");
+        let ns = match root.tag_name().namespace() {
+            Some("http://www.gribuser.ru/xml/fictionbook/2.0") => {
+                r#" xmlns="http://www.gribuser.ru/xml/fictionbook/2.0""#
+            }
+            None => r#" xmlns="""#,
+            _ => return Err("Неизвестное пространство имён FB2".into()),
+        };
+        let mut section = format!(r#"<section{ns} id="{id}"><title><p>{number}</p></title>"#);
+        for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            if line.is_empty() {
+                section.push_str("<empty-line/>");
+            } else {
+                section.push_str(&format!(
+                    "<p>{}</p>",
+                    line.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                ));
+            }
+        }
+        section.push_str("</section>");
+        let (at, insert) = if let Some(body) = notes {
+            let at = xml[body.range()]
+                .rfind("</")
+                .ok_or("Нет закрывающего тега тела примечаний")?;
+            (body.range().start + at, section)
+        } else {
+            (
+                bodies.last().ok_or("Нет тела книги")?.range().end,
+                format!(r#"<body{ns} name="notes">{section}</body>"#),
+            )
+        };
+        let mut sel = self.sel.clone();
+        let mut b = self.blocks.get(sel.index).cloned().ok_or("Нет абзаца")?;
+        if b.range.end > at {
+            return Err("Выберите абзац перед концом тела примечаний".into());
+        }
+        let r = if let Some((y, x)) = sel.cell {
+            let t = b.table.as_mut().ok_or("Нет таблицы")?;
+            t.changed = true;
+            t.rows
+                .get_mut(y)
+                .and_then(|row| row.cells.get_mut(x))
+                .ok_or("Нет ячейки")?
+        } else {
+            if b.table.is_some() || !b.images.is_empty() && b.rich.text.is_empty() {
+                return Err("Выберите текстовый абзац".into());
+            }
+            &mut b.rich
+        };
+        if (sel.range.is_empty() && r.href(sel.range.clone()).is_some())
+            || r.text.get(sel.range.clone()).is_none()
+            || r.marks.iter().any(|m| {
+                m.tag == "a" && m.span.start < sel.range.end && m.span.end > sel.range.start
+            })
+        {
+            return Err("Выберите текст вне существующей ссылки".into());
+        }
+        if sel.range.is_empty() {
+            let label = format!("[{number}]");
+            r.insert_text(&label, r.text[..sel.range.start].chars().count());
+            sel.range.end += label.len();
+        }
+        r.link(sel.range.clone(), &format!("#{id}"))?;
+        r.note();
+        // Insert after the source without invalidating the source block's offsets.
+        let source = b.range.clone();
+        let replacement = if let Some(t) = &b.table {
+            t.xml()
+        } else {
+            b.refresh_line();
+            b.rich.xml()
+        };
+        xml.insert_str(at, &insert);
+        xml.replace_range(source, &replacement);
+        self.commit(xml)?;
+        self.sel = sel;
+        self.go = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn create_notes_and_undo() {
+    let mut e = Editor::default();
+    e.new_book();
+    let original = e.xml.replace("<p></p>", r#"<p id="note1">Текст</p>"#);
+    e.commit(original.clone()).unwrap();
+    e.sel.index = 1;
+    e.sel.range = 10..10;
+    e.create_note("A & B\n\n<пример>").unwrap();
+    assert!(e.xml.contains("[2]</a>"));
+    assert!(e
+        .xml
+        .contains("<p>A &amp; B</p><empty-line/><p>&lt;пример&gt;</p>"));
+    e.start_link();
+    assert!(e.note);
+    e.sel.range = 10..10;
+    assert!(e.create_note("Рядом со ссылкой").is_err());
+    e.sel.range = 0..4;
+    e.create_note("Ещё").unwrap();
+    assert_eq!(e.xml.matches("name=\"notes\"").count(), 1);
+    assert!(e.xml.contains("#note3"));
+    check::validate(&e.xml).unwrap();
+    e.rollback(false);
+    e.rollback(false);
+    assert_eq!(e.xml, original);
 }

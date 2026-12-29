@@ -73,12 +73,63 @@ pub fn sprite(ui: &Ui, icon: usize, size: f32) -> Image<'static> {
         pos2((index + 1) as f32 / count, 1.),
     ))
 }
+pub trait ButtonHint {
+    fn hint_above(self, label: impl AsRef<str>) -> Self;
+}
+
+impl ButtonHint for Response {
+    fn hint_above(self, label: impl AsRef<str>) -> Self {
+        let Some(pos) = self.hover_pos() else {
+            return self;
+        };
+        let ctx = &self.ctx;
+        let style = ctx.style();
+        let wait =
+            style.interaction.tooltip_delay - ctx.input(|i| i.pointer.time_since_last_movement());
+        if wait > 0. {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));
+            return self;
+        }
+        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, self.id.with("hint")));
+        let screen = ctx.screen_rect();
+        let text = painter.layout(
+            label.as_ref().to_owned(),
+            TextStyle::Body.resolve(&style),
+            style.visuals.text_color(),
+            style
+                .spacing
+                .tooltip_width
+                .min((screen.width() - 16.).max(1.)),
+        );
+        let size = text.size() + vec2(16., 8.);
+        let x = (pos.x - size.x / 2.)
+            .clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
+        let above = pos.y - size.y - 10.;
+        // У верхнего края окна оставляем зазор под всем указателем мыши.
+        let y = if above >= screen.top() {
+            above
+        } else {
+            pos.y + 32.
+        };
+        let rect = Rect::from_min_size(pos2(x, y), size);
+        painter.rect(
+            rect,
+            4.,
+            style.visuals.window_fill(),
+            style.visuals.window_stroke(),
+            StrokeKind::Inside,
+        );
+        painter.galley(rect.min + vec2(8., 4.), text, style.visuals.text_color());
+        self
+    }
+}
+
 pub fn tool(ui: &mut Ui, icon: usize, label: &str, on: bool, enabled: bool) -> bool {
     let size = if icon >= 100 { 18. } else { 22. };
     let img = sprite(ui, icon, size);
     let r = ui
-        .add_enabled(enabled, ImageButton::new(img).selected(on).frame(on))
-        .on_hover_text(label);
+        .add_enabled(enabled, ImageButton::new(img).selected(on).frame(false))
+        .hint_above(label);
     if r.hovered() {
         ui.painter().rect_stroke(
             r.rect.expand(1.),
@@ -91,6 +142,18 @@ pub fn tool(ui: &mut Ui, icon: usize, label: &str, on: bool, enabled: bool) -> b
 }
 impl Editor {
     fn clipboard(&mut self, cmd: usize) -> Result<(), String> {
+        if let Some(text) = self.span_text() {
+            let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+            if cmd == 14 {
+                return self.replace_span(&cb.get_text().map_err(|e| e.to_string())?);
+            }
+            cb.set_text(text).map_err(|e| e.to_string())?;
+            return if cmd == 12 {
+                self.replace_span("")
+            } else {
+                Ok(())
+            };
+        }
         let sel = self.sel.clone();
         let range = if self.code {
             self.source.clone()
@@ -118,6 +181,9 @@ impl Editor {
         } else {
             String::new()
         };
+        if value.contains(['\n', '\r']) && self.can_paste_lines() {
+            return self.replace_span(&value);
+        }
         let next = range.start + value.len();
         if self.code {
             self.xml.replace_range(range, &value);
@@ -148,7 +214,7 @@ impl Editor {
         Ok(())
     }
     pub fn new_book(&mut self) {
-        if self.dirty && !confirm() {
+        if !self.confirm_save() {
             return;
         }
         let stamp = std::time::SystemTime::now()
@@ -184,7 +250,7 @@ impl Editor {
             ..Default::default()
         };
     }
-    fn add_image(&mut self, insert: usize) -> Result<(), String> {
+    pub fn add_image(&mut self, insert: usize, missing: Option<&str>) -> Result<(), String> {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Рисунки", &["png", "jpg", "jpeg", "gif"])
             .pick_file()
@@ -219,7 +285,17 @@ impl Editor {
         {
             seq += 1;
         }
-        let id = format!("img-{seq}.{ext}");
+        let id = if let Some(link) = missing {
+            let name = link.trim_start_matches('#');
+            if name.is_empty() || d.descendants().any(|n| n.attribute("id") == Some(name)) {
+                return Err("Пустой или занятый ID рисунка. Проверьте вложения книги.".into());
+            }
+            name.replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+        } else {
+            format!("img-{seq}.{ext}")
+        };
         let mut xml = self.xml.clone();
         let end = xml.rfind("</").ok_or("Нет корневого элемента")?;
         let ns = "http://www.gribuser.ru/xml/fictionbook/2.0";
@@ -302,14 +378,19 @@ impl Editor {
     ) {
         let loaded = !self.name.is_empty();
         let body = loaded && current == 1;
-        self.extra.folder = self.prefs.folder.clone();
+        if !self.prefs.folder.as_os_str().is_empty() {
+            self.extra
+                .roots
+                .insert(std::mem::take(&mut self.prefs.folder));
+        }
         self.extra.load_scripts();
         let mut command = None;
         Window::new("Справка • FB2 Rust 0.9.0")
             .open(&mut self.help)
             .show(ctx, |ui| {
                 ui.label("F2 — сохранить • Shift+F2 — сохранить как • F8 — проверка");
-                ui.label("Shift+Enter — разрезать секцию в обычном абзаце");
+                ui.label("Shift+Enter — разделить секцию или сделать выделенный абзац заголовком");
+                ui.label("Дерево: Shift — диапазон, Ctrl — отдельные секции, ← и → — изменить вложенность");
                 ui.label("Ctrl+F / Ctrl+H — поиск и замена • F6 — текст / XML");
                 ui.label("Значки FictionBook Editor Next • GPL-3.0-or-later");
             });
@@ -341,7 +422,7 @@ impl Editor {
                     (Modifiers::ALT | Modifiers::SHIFT, Key::B, "Тело"),
                     (Modifiers::CTRL, Key::D, "Добавить автора"),
                     (Modifiers::ALT, Key::A, "Автор"),
-                    (Modifiers::CTRL, Key::T, "Заголовок секции"),
+                    (Modifiers::CTRL, Key::T, "Добавить заголовок"),
                     (Modifiers::CTRL, Key::N, "Эпиграф"),
                     (Modifiers::CTRL, Key::J, "Аннотация"),
                     (Modifiers::CTRL, Key::P, "Стихи"),
@@ -429,7 +510,7 @@ impl Editor {
                             .pick_file()
                         {
                             match std::fs::read_to_string(path) {
-                                Ok(xml) if !self.dirty || confirm() => {
+                                Ok(xml) if self.confirm_save() => {
                                     self.restore_xml(xml);
                                 }
                                 Err(e) => self.message = e.to_string(),
@@ -579,7 +660,7 @@ impl Editor {
                 ui.menu_button("Добавить", |ui| {
                     for (icon, title, key, cmd) in [
                         (127, "Тело", "Alt+Shift+B", "Тело"),
-                        (128, "Заголовок", "Ctrl+T", "Заголовок секции"),
+                        (128, "Заголовок", "Ctrl+T", "Добавить заголовок"),
                         (129, "Эпиграф", "Ctrl+N", "Эпиграф"),
                         (130, "Аннотация", "Ctrl+J", "Аннотация"),
                         (29, "Автор", "Ctrl+D", "Добавить автора"),
@@ -660,8 +741,13 @@ impl Editor {
                         }
                     }
                     ui.separator();
-                    for title in ["Текст", "Заголовок секции", "Подзаголовок", "Цитата"]
-                    {
+                    for title in [
+                        "Текст",
+                        "Заголовок секции",
+                        "Подзаголовок",
+                        "Цитата",
+                        "Преобразовать в абзацы",
+                    ] {
                         if ui.add_enabled(body, Button::new(title)).clicked() {
                             action = Some(title);
                             ui.close_menu();
@@ -669,6 +755,27 @@ impl Editor {
                     }
                 });
                 ui.menu_button("Сервис", |ui| {
+                    if ui
+                        .add_enabled(loaded && !self.code, Button::new("Вложения и ссылки…"))
+                        .clicked()
+                    {
+                        sync(&mut self.xml, &mut self.blocks);
+                        match attachments::Manager::scan(&self.xml) {
+                            Ok(m) => self.attachments = Some(m),
+                            Err(err) => self.message = err,
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Папки скриптов…").clicked() {
+                        self.settings = true;
+                        self.tab = 1;
+                        ui.close_menu();
+                    }
+                    if ui.button("Библиотека и закрепление…").clicked() {
+                        self.extra.scripts = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Настройки…").clicked() {
                         self.settings = true;
                         ui.close_menu();
@@ -686,46 +793,7 @@ impl Editor {
                         ui.close_menu();
                     }
                 });
-                ui.menu_button("Скрипты", |ui| {
-                    if ui.button("Библиотека и закрепление…").clicked() {
-                        self.extra.scripts = true;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    let mut groups = std::collections::BTreeMap::new();
-                    for p in &self.extra.files {
-                        groups
-                            .entry(p.parent().unwrap())
-                            .or_insert_with(Vec::new)
-                            .push(p);
-                    }
-                    ScrollArea::vertical().max_height(610.).show(ui, |ui| {
-                        for (dir, paths) in groups {
-                            let label = dir.file_name().unwrap_or_default().to_string_lossy();
-                            ui.push_id(dir, |ui| {
-                                ui.menu_button(clean(&label), |ui| {
-                                    ScrollArea::vertical().max_height(530.).show(ui, |ui| {
-                                        for p in paths {
-                                            if ui
-                                                .add_enabled(
-                                                    body,
-                                                    Button::new(clean(
-                                                        &p.file_stem().unwrap().to_string_lossy(),
-                                                    )),
-                                                )
-                                                .on_hover_text(p.display().to_string())
-                                                .clicked()
-                                            {
-                                                self.script.launch = Some(p.clone());
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
-                                })
-                            });
-                        }
-                    });
-                });
+                ui.menu_button("Скрипты", |ui| self.folder_list(ui, body));
                 ui.menu_button("Справка", |ui| {
                     for label in ["Помощь    F1", "О программе…"] {
                         if ui.button(label).clicked() {
@@ -773,6 +841,14 @@ impl Editor {
                             10..=14 | 111 => loaded && current != 0,
                             _ => loaded,
                         };
+                        if n == 400 {
+                            ui.menu_image_button(sprite(ui, 400, 18.), |ui| {
+                                self.folder_list(ui, body)
+                            })
+                            .response
+                            .hint_above("Скрипты");
+                            continue;
+                        }
                         if tool(ui, n, label, n == current + 4 && loaded, enabled) {
                             command = Some(n);
                         }
@@ -794,26 +870,16 @@ impl Editor {
             }
             if !self.panels[1] {
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("Скрипты…")
-                        .on_hover_text("Отметьте галочками нужные скрипты в библиотеке")
-                        .clicked()
-                    {
-                        self.extra.scripts = true;
-                    }
-                    if ui
-                        .add_enabled(body, Button::new("Маркеры списков"))
-                        .clicked()
-                    {
-                        self.start_markers();
-                    }
+                    ui.menu_image_text_button(sprite(ui, 400, 16.), "Скрипты ▾", |ui| {
+                        self.folder_list(ui, body)
+                    });
                     for p in self.extra.pins.intersection(&self.extra.files) {
                         if ui
                             .add_enabled(
                                 body,
                                 Button::new(clean(&p.file_stem().unwrap().to_string_lossy())),
                             )
-                            .on_hover_text(p.display().to_string())
+                            .hint_above(p.display().to_string())
                             .clicked()
                         {
                             self.script.launch = Some(p.clone());
@@ -847,7 +913,7 @@ impl Editor {
                 3 => *validate = true,
                 4..=6 => *view = n - 4,
                 7 | 8 | 34 | 35 => {
-                    if let Err(e) = self.add_image(n) {
+                    if let Err(e) = self.add_image(n, None) {
                         self.message = e;
                     }
                 }
@@ -860,10 +926,10 @@ impl Editor {
                 16 => self.rollback(true),
                 23 | 24 => {
                     self.start_link();
-                    self.note = n == 24;
+                    self.note |= n == 24;
                 }
                 25 => self.message = self.set_link("").err().unwrap_or_default(),
-                400 => self.extra.scripts = !self.extra.scripts,
+
                 _ => {}
             }
         }
@@ -983,4 +1049,110 @@ fn id_and_links() {
 fn clean(s: &str) -> &str {
     s.trim_start_matches(|c: char| c.is_ascii_digit())
         .trim_start_matches("_")
+}
+
+fn script_folder(
+    ui: &mut Ui,
+    dir: &std::path::Path,
+    files: &std::collections::BTreeSet<std::path::PathBuf>,
+    body: bool,
+    launch: &mut Option<std::path::PathBuf>,
+) {
+    let label = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+    ui.push_id(dir, |ui| {
+        let response = ui
+            .menu_button(format!("       {label}"), |ui| {
+                let mut subdirs = std::collections::BTreeSet::new();
+                let mut entries = Vec::new();
+                for path in files {
+                    let Ok(relative) = path.strip_prefix(dir) else {
+                        continue;
+                    };
+                    if path.parent() == Some(dir) {
+                        entries.push(path);
+                    } else if let Some(first) = relative.iter().next() {
+                        subdirs.insert(dir.join(first));
+                    }
+                }
+                ScrollArea::vertical()
+                    .id_salt(dir)
+                    .max_height(530.)
+                    .show(ui, |ui| {
+                        for sub in subdirs {
+                            script_folder(ui, &sub, files, body, launch);
+                        }
+                        for file in entries {
+                            let name = file.file_stem().unwrap_or_default().to_string_lossy();
+                            if ui
+                                .add_enabled(
+                                    body,
+                                    Button::image_and_text(
+                                        script_icon(ui, file, false),
+                                        clean(&name),
+                                    ),
+                                )
+                                .hint_above(file.display().to_string())
+                                .clicked()
+                            {
+                                *launch = Some(file.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            })
+            .response;
+        let rect =
+            Rect::from_center_size(response.rect.left_center() + vec2(12., 0.), vec2(16., 16.));
+        script_icon(ui, dir, true).paint_at(ui, rect);
+        response.hint_above(dir.display().to_string());
+    });
+}
+
+impl Editor {
+    fn folder_list(&mut self, ui: &mut Ui, body: bool) {
+        for root in self.extra.script_folders() {
+            script_folder(ui, root, &self.extra.files, body, &mut self.script.launch);
+        }
+    }
+}
+
+pub(super) fn script_icon(ui: &Ui, path: &std::path::Path, folder: bool) -> Image<'static> {
+    let id = Id::new(("script-icon", path, folder));
+    let tex = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<TextureHandle>>(id))
+        .unwrap_or_else(|| {
+            let mut stem = if folder {
+                path.as_os_str().to_owned()
+            } else {
+                path.with_extension("").into_os_string()
+            };
+            stem.push(".ico");
+            let texture = [std::path::PathBuf::from(stem), path.join("folder.ico")]
+                .into_iter()
+                .take(if folder { 2 } else { 1 })
+                .find_map(|p| {
+                    if std::fs::metadata(&p).ok()?.len() > 2_000_000 {
+                        return None;
+                    }
+                    let mut reader = ::image::ImageReader::open(p).ok()?;
+                    let mut limits = ::image::Limits::default();
+                    limits.max_image_width = Some(512);
+                    limits.max_image_height = Some(512);
+                    reader.limits(limits);
+                    let pixels = reader.decode().ok()?.to_rgba8();
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [pixels.width() as usize, pixels.height() as usize],
+                        pixels.as_raw(),
+                    );
+                    Some(
+                        ui.ctx()
+                            .load_texture("script-icon", image, TextureOptions::LINEAR),
+                    )
+                });
+            ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        });
+    tex.map(|t| Image::new((t.id(), vec2(16., 16.))))
+        .unwrap_or_else(|| sprite(ui, if folder { 1 } else { 400 }, 16.))
 }

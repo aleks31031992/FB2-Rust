@@ -1,0 +1,249 @@
+sf_history	Альтернативная история
+sci_anachem	Аналитическая химия
+humor_anecdote	Анекдоты
+antique_ant	Античная литература
+architecture_book	Архитектура
+astrology	Астрология
+sci_cosmos	Астрономия и космос
+aphorisms	Афоризмы
+comp_db	Базы данных
+banking	Банковское дело
+fable	Басня
+nonf_biography	Биографии и мемуары
+sci_biology	Биология
+sci_biophys	Биофизика
+sci_biochem	Биохимия
+sf_action	Боевая фантастика
+det_action	Боевик
+sci_botany	Ботаника
+religion_budda	Буддизм
+accounting	Бухгалтерский учёт
+in_verse	В стихах
+vers_libre	Верлибр
+adv_western	Вестерн
+sci_veterinary	Ветеринария
+visual_poetry	Визуальная поэзия
+vaudeville	Водевиль
+nonf_military	Военная документалистика
+military_history	Военная история
+prose_military	Военная проза
+military	Военное дело
+military_arts	Военное искусство
+military_special	Военные специальности
+sci_geo	Геология и география
+sf_heroic	Героическая фантастика
+sf_fantasy_city	Городское фэнтези
+sci_state	Государство и право
+gothic_novel	Готический роман
+sci_business	Деловая литература
+paper_work	Делопроизводство
+detective	Детектив
+det_maniac	Детектив о маньяках
+children	Детская литература
+child_prose	Детская проза
+psy_childs	Детская психология
+child_sf	Детская фантастика
+child_adv	Детские приключения
+child_verse	Детские стихи
+child_det	Детский детектив
+child_folklore	Детский фольклор
+design	Дизайн
+dissident	Диссидентская литература
+nonfiction	Документальная литература
+home	Дом и семья
+home_pets	Домашние животные
+drama	Драма
+dramaturgy	Драматургия
+antique_russian	Древнерусская литература
+riddles	Загадки
+notes	Заметки
+home_health	Здоровье
+sci_zoo	Зоология
+prose_game	Игровая проза
+visual_arts	Изобразительное искусство
+religion_hinduism	Индуизм
+foreign_language	Иностранные языки
+comp_www	Интернет
+sf_irony	Ироническая фантастика
+det_irony	Иронический детектив
+sf_fantasy_irony	Ироническое фэнтези
+religion_islam	Ислам
+prose_history	Историческая проза
+adv_history	Исторические приключения
+det_history	Исторический детектив
+love_history	Исторический любовный роман
+historical_fantasy	Историческое фэнтези
+sci_history	История
+religion_judaism	Иудаизм
+religion_catholicism	Католицизм
+sf_cyberpunk	Киберпанк
+cine	Кино
+screenplays	Киносценарии
+prose_classic	Классическая проза
+det_classic	Классический детектив
+home_collecting	Коллекционирование
+comedy	Комедия
+comp_hard	Компьютерное оборудование
+computers	Компьютеры
+prose_counter	Контркультура
+love_short	Короткий любовный роман
+short_story	Короткий рассказ
+sf_space_opera	Космическая опера
+sf_space	Космическая фантастика
+det_crime	Криминальный детектив
+nonf_criticism	Критика
+det_hard	Крутой детектив
+home_cooking	Кулинария
+sci_culture	Культурология
+limerick	Лимерики
+lyrics	Лирика
+personal_finance	Личные финансы
+love_sf	Любовная фантастика
+love_detective	Любовный детектив
+love	Любовный роман
+prose_magic	Магический реализм
+small_business	Малый бизнес
+marketing	Маркетинг
+sci_math	Математика
+sci_medicine	Медицина
+thriller_medical	Медицинский триллер
+management	Менеджмент
+sci_metal	Металлургия
+global_economy	Мировая экономика
+mystery	Мистерия
+sf_mystic	Мистика
+antique_myths	Мифы и легенды
+adv_maritime	Морские приключения
+music	Музыка
+folk_songs	Народные песни
+folk_tale	Народные сказки
+science	Наука
+sf	Научная фантастика
+sci_popular	Научно-популярная литература
+real_estate	Недвижимость
+unfinished	Незавершённые произведения
+nsf	Ненаучная фантастика
+sci_medicine_alternative	Нетрадиционная медицина
+sci_social_studies	Обществознание
+comp_osnet	Операционные системы и сети
+org_behavior	Организационное поведение
+sci_orgchem	Органическая химия
+military_weapon	Оружие
+love_hard	Остросюжетный любовный роман
+industries	Отрасли бизнеса
+palindromes	Палиндромы
+sci_pedagogy	Педагогика
+periodic	Периодика
+song_poetry	Песенная поэзия
+great_story	Повесть
+ya	Подростковая литература
+child_education	Познавательные книги для детей
+job_hunting	Поиск работы
+det_political	Политический детектив
+sci_politics	Политология
+det_police	Полицейский детектив
+popadanec	Попаданцы
+popular_business	Популярная деловая литература
+proverbs	Пословицы и поговорки
+sf_postapocalyptic	Постапокалипсис
+poetry	Поэзия
+auto_regulations	Правила дорожного движения
+religion_orthodoxy	Православие
+adventure	Приключения
+adv_animal	Приключения о животных
+adv_indian	Приключения об индейцах
+comp_programming	Программирование
+comp_soft	Программное обеспечение
+prose	Проза
+religion_protestantism	Протестантизм
+sf_etc	Прочая фантастика
+other	Прочее
+sci_psychology	Психология
+psy_sex_and_family	Психология семьи и отношений
+psy_theraphy	Психотерапия
+nonf_publicism	Публицистика
+geo_guides	Путеводители
+adv_geo	Путешествия и география
+sci_radio	Радиоэлектроника
+home_entertain	Развлечения
+story	Рассказ
+sci_religion	Религиоведение
+religion_rel	Религиозные тексты
+religion	Религия
+sci_abstract	Рефераты
+roman	Роман
+ref_guide	Руководства
+home_crafts	Рукоделие
+prose_rus_classic	Русская классика
+sagas	Саги
+home_garden	Сад и огород
+religion_self	Самосовершенствование
+humor_satire	Сатира
+home_diy	Сделай сам
+home_sex	Секс
+prose_sentimental	Сентиментальная проза
+child_tale	Сказки для детей
+fairy_fantasy	Сказочное фэнтези
+ref_dict	Словари
+prose_su_classics	Советская классика
+prose_contemporary	Современная проза
+love_contemporary	Современный любовный роман
+sf_social	Социальная фантастика
+home_sport	Спорт
+reference	Справочная литература
+ref_ref	Справочники
+antique_east	Старинная восточная литература
+antique_european	Старинная европейская литература
+antique	Старинная литература
+sf_stimpank	Стимпанк
+sci_build	Строительство
+scenarios	Сценарии
+theatre	Театр
+sci_tech	Техника
+thriller_techno	Технотриллер
+sf_technofantasy	Технофэнтези
+trade	Торговля
+tragedy	Трагедия
+sci_transport	Транспорт
+thriller	Триллер
+sf_horror	Ужасы
+sci_textbook	Учебники
+det_cozy	Уютный детектив
+sf_detective	Фантастический детектив
+fanfiction	Фанфики
+extravaganza	Феерия
+sci_phys	Физика
+sci_physchem	Физическая химия
+sci_philology	Филология
+sci_philosophy	Философия
+folklore	Фольклор
+stock	Фондовый рынок
+sf_fantasy	Фэнтези
+sci_chem	Химия
+palmistry	Хиромантия
+religion_christianity	Христианство
+comp_dsp	Цифровая обработка сигналов
+sci_crib	Шпаргалки
+det_espionage	Шпионский детектив
+religion_esoterics	Эзотерика
+sci_ecology	Экология
+economics	Экономика
+sci_economy	Экономические науки
+experimental_poetry	Экспериментальная поэзия
+ref_encyc	Энциклопедии
+epistolary_fiction	Эпистолярная проза
+epic_poetry	Эпическая поэзия
+prose_epic	Эпическая проза
+sf_epic	Эпическая фантастика
+epic	Эпос
+love_erotica	Эротика
+essay	Эссе
+humor	Юмор
+humor_prose	Юмористическая проза
+sf_humor	Юмористическая фантастика
+humor_verse	Юмористические стихи
+humor_fantasy	Юмористическое фэнтези
+thriller_legal	Юридический триллер
+sci_juris	Юриспруденция
+sci_linguistic	Языкознание
+religion_paganism	Язычество

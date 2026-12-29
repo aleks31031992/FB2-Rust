@@ -24,7 +24,7 @@ fn sentence(s: &str, p: usize) -> Range<usize> {
     }
     a..s.len()
 }
-fn chars(s: &str, r: Range<usize>) -> CCursorRange {
+pub(super) fn chars(s: &str, r: Range<usize>) -> CCursorRange {
     let pos = |n| CCursor::new(s[..s.floor_char_boundary(n)].chars().count());
     CCursorRange::two(pos(r.start), pos(r.end))
 }
@@ -58,26 +58,50 @@ pub fn capture(ui: &Ui, out: &text_edit::TextEditOutput, s: &str) -> Range<usize
 
 pub fn focus(ctx: &Context, id: Id, s: &str, r: Range<usize>) {
     let mut state = text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-    state.cursor.set_char_range(Some(chars(s, r)));
+    let target = chars(s, r);
+    state.cursor.set_char_range(Some(target));
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
-    ctx.data_mut(|d| d.insert_temp(id.with("scroll"), true));
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id.with("scroll"),
+            (
+                target.primary.index,
+                target.primary.index != target.secondary.index,
+            ),
+        )
+    });
 }
-pub fn scroll(ui: &Ui, out: &text_edit::TextEditOutput) {
+pub fn scroll(ui: &Ui, out: &text_edit::TextEditOutput, cell: bool) {
     search::paint(ui, out);
-    if ui
+    if let Some((at, selection)) = ui
         .ctx()
-        .data_mut(|d| d.remove_temp::<bool>(out.response.id.with("scroll")))
-        .is_some()
+        .data_mut(|d| d.remove_temp::<(usize, bool)>(out.response.id.with("scroll")))
     {
-        if let Some(c) = out.cursor_range {
-            ui.scroll_to_rect(
-                out.galley
-                    .pos_from_cursor(&c.primary)
-                    .translate(out.galley_pos.to_vec2()),
-                Some(Align::Center),
-            );
+        // A separate search window may own focus, so cursor_range can be absent.
+        let cursor = out.galley.from_ccursor(CCursor::new(at));
+        let caret = out
+            .galley
+            .pos_from_cursor(&cursor)
+            .translate(out.galley_pos.to_vec2());
+        if cell && selection {
+            ui.data_mut(|d| d.insert_temp(Id::new("table-caret"), Some(caret)));
         }
+        if selection || !ui.clip_rect().contains_rect(caret) {
+            ui.scroll_to_rect_animation(
+                caret,
+                selection.then_some(Align::Center),
+                style::ScrollAnimation::none(),
+            );
+            ui.ctx().request_repaint();
+        }
+    } else if out.response.changed() && ui.input(|i| i.key_pressed(Key::Delete)) {
+        // Replace TextEdit's automatic scroll target when deleting in place.
+        ui.scroll_to_rect_animation(
+            Rect::from_center_size(ui.clip_rect().center(), Vec2::ZERO),
+            None,
+            style::ScrollAnimation::none(),
+        );
     }
 }
 
@@ -300,6 +324,7 @@ impl Editor {
             return;
         }
         self.go = false;
+        self.span = Default::default();
         if self.code {
             self.folds.expand(&self.xml);
             focus(
@@ -412,7 +437,7 @@ impl Editor {
                     .show(ui)
             })
             .inner;
-        scroll(ui, &out);
+        scroll(ui, &out, false);
         if out.response.has_focus() {
             let range = capture(ui, &out, content);
             if folded {

@@ -3,7 +3,7 @@ pub struct Panel {
     items: Vec<(usize, String, bool)>,
     pos: usize,
     pub to: char,
-    clear: bool,
+    pub(super) clear: bool,
     version: usize,
     changed: usize,
     removed: usize,
@@ -69,7 +69,7 @@ impl Editor {
                     p.items[p.pos].1
                 ));
                 ui.label(&p.preview);
-                ui.label("Новый маркер");
+                ui.label(format!("Новый маркер: {}", p.to));
                 ui.horizontal_wrapped(|ui| {
                     for c in "•●○▪■□–—►◆◇-‣◦✓".chars() {
                         ui.selectable_value(&mut p.to, c, RichText::new(c.to_string()).size(19.));
@@ -189,8 +189,20 @@ impl Panel {
                 if r.text[m.clone()] != self.to.to_string() {
                     let a = r.text[..m.start].chars().count();
                     let z = r.text[..m.end].chars().count();
-                    r.insert_text(&self.to.to_string(), a);
-                    r.delete_char_range(a + 1..z + 1);
+                    if r.marks.iter().any(|mark| {
+                        (m.start < mark.span.start && mark.span.start < m.end)
+                            || (m.start < mark.span.end && mark.span.end < m.end)
+                    }) {
+                        self.skipped += 1;
+                        continue;
+                    }
+                    let separator = if r.text[m.end..].starts_with(char::is_whitespace) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    let count = r.insert_text(&format!("{}{separator}", self.to), a);
+                    r.delete_char_range(a + count..z + count);
                     xml.replace_range(b.range.clone(), &r.xml());
                     self.changed += 1;
                 }
@@ -248,4 +260,16 @@ impl Panel {
         }
         Ok(())
     }
+}
+
+#[test]
+fn replace_attached_marker() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.blocks[1].rich.insert_text("•Первый", 0);
+    e.start_markers();
+    let mut panel = e.markers.take().unwrap();
+    panel.to = '–';
+    panel.act(&mut e, 2).unwrap();
+    assert!(e.xml.contains("– Первый"));
 }

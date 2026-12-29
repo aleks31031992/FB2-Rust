@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub guides: [[u8; 3]; 13],
+    pub thickness: u8,
     pub size: u8,
     pub body: String,
     pub code: String,
@@ -16,6 +18,7 @@ pub struct Prefs {
     pub syntax: bool,
     pub pair: bool,
     pub lite: bool,
+    pub block_labels: bool,
     pub restore: bool,
     pub original: bool,
     pub charset: String,
@@ -24,6 +27,8 @@ pub struct Prefs {
     pub nbsp: String,
     pub keys: Vec<String>,
     pub folder: PathBuf,
+    #[serde(skip)]
+    pub sources: std::collections::BTreeSet<PathBuf>,
     pub ask: bool,
 }
 const KEYS: &[(&str, &str)] = &[
@@ -51,6 +56,22 @@ const KEYS: &[(&str, &str)] = &[
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            guides: [
+                [56, 132, 180],
+                [48, 154, 112],
+                [180, 115, 55],
+                [151, 111, 190],
+                [18, 72, 177],
+                [215, 75, 136],
+                [0, 152, 162],
+                [126, 110, 153],
+                [110, 160, 29],
+                [226, 143, 10],
+                [156, 79, 193],
+                [255, 64, 64],
+                [222, 184, 0],
+            ],
+            thickness: 3,
             size: 12,
             body: "Стандартный".into(),
             code: "Стандартный".into(),
@@ -64,6 +85,7 @@ impl Default for Prefs {
             syntax: true,
             pair: false,
             lite: false,
+            block_labels: true,
             restore: true,
             original: true,
             charset: "UTF-8".into(),
@@ -72,6 +94,7 @@ impl Default for Prefs {
             nbsp: "\u{a0}".into(),
             keys: KEYS.iter().map(|v| v.1.into()).collect(),
             folder: PathBuf::new(),
+            sources: Default::default(),
             ask: false,
         }
     }
@@ -120,6 +143,44 @@ fn shortcut(s: &str) -> Option<(Modifiers, Key)> {
     Some((m, k))
 }
 impl Prefs {
+    pub fn guide(&self, index: usize) -> Color32 {
+        let [r, g, b] = self.guides[index];
+        Color32::from_rgb(r, g, b)
+    }
+    fn line_options(&mut self, ui: &mut Ui) {
+        ui.add(Slider::new(&mut self.thickness, 1..=6).text("Толщина линий"));
+        Grid::new("guide-colors").show(ui, |ui| {
+            for (i, label) in [
+                "Секция",
+                "Секция 2",
+                "Секция 3",
+                "Секция 4",
+                "Заголовок",
+                "Подзаголовок",
+                "Таблица",
+                "Рисунок",
+                "Стих",
+                "Цитата",
+                "Эпиграф",
+                "Аннотация",
+                "История",
+            ]
+            .iter()
+            .enumerate()
+            {
+                ui.color_edit_button_srgb(&mut self.guides[i]);
+                ui.label(*label);
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        if ui.button("Вернуть стандартные линии").clicked() {
+            self.guides = Self::default().guides;
+            self.thickness = Self::default().thickness;
+        }
+    }
+
     pub fn read() -> Self {
         let mut p: Self = std::fs::read(config())
             .ok()
@@ -128,6 +189,7 @@ impl Prefs {
         if p.keys.len() != KEYS.len() {
             p.keys = Self::default().keys
         }
+        p.thickness = p.thickness.clamp(1, 6);
         p.size = p.size.clamp(8, 36);
         p
     }
@@ -194,6 +256,7 @@ impl Editor {
         let p = self.options.get_or_insert_with(|| {
             let mut p = self.prefs.clone();
             p.lite = self.extra.lite;
+            p.sources = self.extra.roots.clone();
             p
         });
         Window::new("Настройки").open(&mut self.settings).default_width(485.).resizable(true).vscroll(true).show(ctx,|ui|{
@@ -202,13 +265,33 @@ ui.separator();
 match self.tab{
 0=>{
 ui.group(|ui|{ui.strong("Общее");ui.horizontal(|ui|{ui.label("Язык интерфейса — русский");ui.label("Размер шрифта");ui.add(DragValue::new(&mut p.size).range(8..=36));});});
-ui.group(|ui|{ui.strong("Тело");combo(ui,"Шрифт текста",&mut p.body,&["Стандартный","Trebuchet MS","Arial","Times New Roman","DejaVu Sans"]);ui.horizontal(|ui|{ui.checkbox(&mut p.custom,"Свои цвета");ui.label("Текст");ui.color_edit_button_srgb(&mut p.fg);ui.label("Фон");ui.color_edit_button_srgb(&mut p.bg);});ui.checkbox(&mut p.lite,"Быстрый режим без загрузки рисунков");});
+ui.group(|ui|{ui.strong("Тело");combo(ui,"Шрифт текста",&mut p.body,&["Стандартный","Trebuchet MS","Arial","Times New Roman","DejaVu Sans"]);ui.horizontal(|ui|{ui.checkbox(&mut p.custom,"Свои цвета");ui.label("Текст");ui.color_edit_button_srgb(&mut p.fg);ui.label("Фон");ui.color_edit_button_srgb(&mut p.bg);});ui.checkbox(&mut p.block_labels,"Мелкие подписи типов блоков");ui.checkbox(&mut p.lite,"Быстрый режим без загрузки рисунков");});
+ui.collapsing("Линии блоков",|ui|p.line_options(ui));
 ui.group(|ui|{ui.strong("Редактор кода");combo(ui,"Шрифт кода",&mut p.code,&["Стандартный","Lucida Console","Consolas","Courier New","DejaVu Sans Mono"]);
 Grid::new("code-options").show(ui,|ui|{ui.checkbox(&mut p.wrap,"Перенос строк");ui.checkbox(&mut p.spaces,"Показывать пробелы");ui.end_row();ui.checkbox(&mut p.syntax,"Подсветка синтаксиса");ui.checkbox(&mut p.lines,"Показывать номера строк");ui.end_row();ui.checkbox(&mut p.ends,"Символы конца строк");ui.checkbox(&mut p.pair,"Подсветка парных тегов");});});
 }
 1=>{
 ui.group(|ui|{ui.strong("Сохранение и открытие");combo(ui,"Кодировка",&mut p.charset,&["UTF-8","windows-1251"]);ui.checkbox(&mut p.original,"Сохранять исходную кодировку");ui.checkbox(&mut p.restore,"Восстанавливать позицию курсора");});
-ui.group(|ui|{ui.strong("Дополнительная папка скриптов");ui.label(p.folder.display().to_string());ui.horizontal(|ui|{if ui.button("Выбрать…").clicked(){if let Some(dir)=rfd::FileDialog::new().pick_folder(){p.folder=dir;}}if ui.button("Очистить").clicked(){p.folder.clear();}});});
+ui.group(|ui| {
+    ui.strong("Папки и файлы скриптов");
+    let bundled=scripts::directory();
+    ui.label(format!("Скрипты сборки — {}",bundled.display()));
+    if bundled.is_dir() && !p.sources.contains(&bundled) && ui.button("+ Подключить Scripts из сборки").clicked(){p.sources.insert(bundled.clone());}
+    if !p.sources.is_empty() && ui.button("Отключить все источники").clicked(){p.sources.clear();}
+    #[cfg(windows)]
+    if ui.button("Открыть папку Scripts").clicked(){if let Err(err)=std::process::Command::new("explorer.exe").arg(&bundled).spawn(){self.message=err.to_string();}}
+    if ui.button("+ Добавить папки…").clicked() {
+        if let Some(paths) = rfd::FileDialog::new().pick_folders() { p.sources.extend(paths); }
+    }
+    ui.small("В меню «Скрипты» видны только подключённые папки. Отдельные файлы доступны в библиотеке.");
+    ScrollArea::vertical().id_salt("script-settings").max_height(140.).show(ui, |ui| {
+        p.sources.retain(|path| ui.horizontal(|ui| {
+            let remove = ui.small_button("×").hint_above("Отключить без удаления с диска").clicked();
+            ui.label(path.display().to_string());
+            !remove
+        }).inner);
+    });
+});
 ui.group(|ui|{ui.strong("Изображения");combo(ui,"Формат новых рисунков",&mut p.image,&["Оригинал","JPEG","PNG"]);ui.add(Slider::new(&mut p.quality,1..=100).text("Качество JPEG"));ui.checkbox(&mut p.ask,"Подтверждать вставку рисунка");});
 ui.horizontal(|ui|{ui.label("Неразрывный пробел");ui.selectable_value(&mut p.nbsp,"\u{a0}".into(),"Обычный U+00A0");ui.selectable_value(&mut p.nbsp,"\u{202f}".into(),"Узкий U+202F");});
 }
@@ -224,6 +307,10 @@ if let Some((j,_))=bad{ui.colored_label(Color32::RED,format!("Повтор ил�
 ui.horizontal(|ui|{apply=ui.add_enabled(bad.is_none(),Button::new("OK")).clicked();cancel=ui.button("Отмена").clicked();});
 });
         if apply {
+            if let Err(e) = self.extra.set_sources(p.sources.clone()) {
+                self.message = format!("Не удалось сохранить список скриптов. {e}");
+                return;
+            }
             let result = std::fs::create_dir_all(recovery())
                 .and_then(|_| write_book(&config(), &serde_json::to_string_pretty(p)?, false));
             if let Err(e) = result {
@@ -233,7 +320,7 @@ ui.horizontal(|ui|{apply=ui.add_enabled(bad.is_none(),Button::new("OK")).clicked
             self.prefs = p.clone();
             self.extra.lite = p.lite;
             self.extra.cache.clear();
-            self.extra.reload();
+
             book::configure(ctx, p);
             self.settings = false;
         }

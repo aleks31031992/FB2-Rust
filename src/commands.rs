@@ -19,6 +19,14 @@ impl Editor {
         if !self.code {
             sync(&mut self.xml, &mut self.blocks);
         }
+        match cmd {
+            "Преобразовать в абзацы" => return self.to_paragraphs(),
+            "Стихи" | "Цитата" => return self.structural(cmd),
+            "Добавить заголовок" => return self.insert_heading_block("title"),
+            "Эпиграф" => return self.insert_heading_block("epigraph"),
+            "Аннотация" => return self.insert_heading_block("annotation"),
+            _ => {}
+        }
         if cmd == "Ошибка" {
             self.report = check::validate(&self.xml).unwrap_or_else(|e| e);
             let at = self
@@ -120,7 +128,18 @@ impl Editor {
                         .ancestors()
                         .find(|a| matches!(a.tag_name().name(), "cite" | "poem" | "epigraph"))
                         .ok_or("Выберите цитату, эпиграф или стихотворение")?;
-                    let at = inner(a)?.end;
+                    if a.children()
+                        .filter(|n| n.is_element() && !n.has_tag_name("date"))
+                        .last()
+                        .is_some_and(|n| n.has_tag_name("text-author"))
+                    {
+                        return Err("Автор уже добавлен".into());
+                    }
+                    let at = a
+                        .children()
+                        .find(|n| n.has_tag_name("date"))
+                        .map(|n| n.range().start)
+                        .unwrap_or(inner(a)?.end);
                     index = self.blocks.partition_point(|v| v.range.end <= at);
                     xml.insert_str(at, &format!("<{q}text-author/>"));
                 }
@@ -170,47 +189,73 @@ impl Editor {
                         })
                         .ok_or("Следом нужен такой же элемент")?;
                     let nested = |v: Node| v.children().any(|c| c.has_tag_name("section"));
-                    if next.attributes().len() != 0
-                        || nested(a) != nested(next)
-                        || next.children().any(|v| {
-                            matches!(v.tag_name().name(), "title" | "annotation" | "epigraph")
-                        })
-                        || next
-                            .first_element_child()
-                            .is_some_and(|v| v.has_tag_name("image"))
-                        || a.last_element_child()
-                            .is_some_and(|v| v.has_tag_name("text-author"))
-                    {
-                        return Err(
-                            "Склейка потеряет атрибуты, заголовок или нарушит структуру".into()
-                        );
-                    }
                     let gap = &xml[a.range().end..next.range().start];
                     if !gap.trim().is_empty() {
                         return Err("Между элементами есть разметка".into());
                     }
-                    xml.replace_range(inner(a)?.end..inner(next)?.start, "\n");
-                }
-                "Убрать внешний" => {
-                    let a = n
-                        .ancestors()
-                        .filter(|a| a.has_tag_name("section"))
-                        .nth(1)
-                        .ok_or("Выберите вложенную секцию")?;
-                    if a.attributes().len() != 0
-                        || a.children().any(|v| {
-                            !(v.has_tag_name("section")
-                                || v.is_text() && v.text().unwrap_or("").trim().is_empty())
-                        })
-                    {
-                        return Err(
-                            "Внешняя секция должна содержать только разделы и не иметь атрибутов"
-                                .into(),
+                    let left = inner(a)?;
+                    if nested(a) && !nested(next) {
+                        // A container section can accept a leaf as another child, with its ID intact.
+                        let close = xml[left.end..a.range().end].to_owned();
+                        let leaf = &xml[next.range()];
+                        xml.replace_range(
+                            left.end..next.range().end,
+                            &format!("{gap}{leaf}{close}"),
                         );
+                    } else {
+                        if next.attributes().len() != 0
+                            || nested(a) != nested(next)
+                            || next.children().any(|v| {
+                                matches!(v.tag_name().name(), "annotation" | "epigraph")
+                                    || v.has_tag_name("title") && (tag != "section" || nested(a))
+                            })
+                            || next
+                                .first_element_child()
+                                .is_some_and(|v| v.has_tag_name("image"))
+                            || tag == "stanza"
+                                && next.children().any(|n| n.has_tag_name("subtitle"))
+                        {
+                            return Err("Склейка потеряет атрибуты или нарушит структуру".into());
+                        }
+                        let mut edits = vec![(left.end..inner(next)?.start, "\n".to_string())];
+                        if tag == "cite" {
+                            for author in a.children().filter(|n| n.has_tag_name("text-author")) {
+                                let mut r = Rich::read(author, &xml);
+                                r.rename("p");
+                                edits.push((author.range(), r.xml()));
+                            }
+                        }
+                        if let Some(title) = next.children().find(|n| n.has_tag_name("title")) {
+                            if title.attributes().len() != 0
+                                || title.children().any(|p| {
+                                    p.is_element()
+                                        && !matches!(p.tag_name().name(), "p" | "empty-line")
+                                })
+                            {
+                                return Err(
+                                    "Заголовок имеет собственные атрибуты или сложную разметку"
+                                        .into(),
+                                );
+                            }
+                            let mut value = String::new();
+                            for node in title.children() {
+                                if node.has_tag_name("p") {
+                                    let mut r = Rich::read(node, &xml);
+                                    r.rename("subtitle");
+                                    value.push_str(&r.xml());
+                                } else {
+                                    value.push_str(&xml[node.range()]);
+                                }
+                            }
+                            edits.push((title.range(), value));
+                        }
+                        edits.sort_by_key(|(r, _)| r.start);
+                        for (range, value) in edits.into_iter().rev() {
+                            xml.replace_range(range, &value);
+                        }
                     }
-                    let content = xml[inner(a)?].to_owned();
-                    xml.replace_range(a.range(), &content);
                 }
+                "Убрать внешний" => xml = sections::unwrap_section(&xml, n)?,
                 _ => return self.structural(cmd),
             }
         }
@@ -242,4 +287,88 @@ fn notes_and_images() {
     let mut r = e.blocks[2].rich.clone();
     r.inline_image(4, "<image/>".into()).unwrap();
     assert!(r.xml().contains("Те<image/>кст"));
+}
+
+#[test]
+fn classic_front_blocks() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace(
+        "<p></p>",
+        "<p>Начало</p><p><strong>Слово</strong> далее</p>",
+    );
+    e.blocks = parse(&e.xml).unwrap();
+    e.sel.index = 2;
+    e.sel.range = 0.."Слово".len();
+    e.command("Аннотация").unwrap();
+    assert!(e
+        .xml
+        .contains("</title><annotation><p></p></annotation><p>Начало</p>"));
+    e.sel.index = 3;
+    assert!(e.command("Аннотация").is_err());
+    let before = e.xml.clone();
+    e.sel.range = 0.."Слово".len();
+    e.command("Эпиграф").unwrap();
+    assert!(e
+        .xml
+        .contains("</title><epigraph><p><strong>Слово</strong></p></epigraph><annotation>"));
+    assert_eq!(e.sel.index, 1);
+    assert!(e.xml.contains("<p> далее</p>"));
+    e.rollback(false);
+    assert_eq!(e.xml, before);
+}
+
+#[test]
+fn classic_empty_title_and_verse() {
+    let mut e = Editor::default();
+    e.new_book();
+    e.xml = e.xml.replace("<title><p>Глава 1</p></title>", "").replace(
+        "<p></p>",
+        "<poem><stanza><v>Строка</v></stanza></poem><p>Текст</p>",
+    );
+    e.blocks = parse(&e.xml).unwrap();
+    e.sel.index = 1;
+    e.command("Добавить заголовок").unwrap();
+    assert!(e.xml.contains("<section><title><p></p></title><poem>"));
+    e.sel.index = 1;
+    e.sel.range = 0.."Строка".len();
+    e.command("Добавить заголовок").unwrap();
+    assert!(e
+        .xml
+        .contains("<stanza><title><p>Строка</p></title><v/></stanza>"));
+}
+
+#[test]
+fn classic_merge() {
+    let mut e = Editor::default();
+    e.new_book();
+    let x = e.xml.replace(
+        "<p></p>",
+        "<p>А</p></section><section><title><p id='h'><emphasis>Б</emphasis></p></title><p>В</p>",
+    );
+    e.commit(x.clone()).unwrap();
+    e.command("Склеить").unwrap();
+    assert!(e
+        .xml
+        .contains("<subtitle id='h'><emphasis>Б</emphasis></subtitle>"));
+    assert_eq!(e.xml.matches("<section>").count(), 1);
+    e.rollback(false);
+    assert_eq!(e.xml, x);
+    e.commit(x.replace("</section><section>", "</section><section id='b'>"))
+        .unwrap();
+    assert!(e.command("Склеить").is_err());
+    e.commit(x.replace("<p>А</p>", "<section><p>А</p></section>"))
+        .unwrap();
+    e.command("Склеить").unwrap();
+    assert!(e.xml.contains("<p>В</p></section></section>"));
+    let mut e = Editor::default();
+    e.new_book();
+    e.commit(e.xml.replace(
+        "<p></p>",
+        "<cite><p>А</p><text-author>Б</text-author></cite><cite><p>В</p></cite>",
+    ))
+    .unwrap();
+    e.sel.index = 1;
+    e.command("Склеить").unwrap();
+    assert!(e.xml.contains("<p>Б</p>\n<p>В</p></cite>"));
 }

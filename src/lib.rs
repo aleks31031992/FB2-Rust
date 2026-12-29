@@ -52,7 +52,7 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 impl Rich {
-    fn read(n: Node, xml: &str) -> Self {
+    pub fn read(n: Node, xml: &str) -> Self {
         let (open, close) = wrap(n, xml);
         let mut r = Self {
             prefix: prefix(&open),
@@ -139,6 +139,9 @@ impl Rich {
         cuts
     }
     pub fn xml(&self) -> String {
+        if self.text.is_empty() && self.marks.is_empty() && self.close.ends_with("empty-line>") {
+            return format!("{}/>", self.open.trim_end_matches('>'));
+        }
         let mut s = self.open.clone();
         let mut stack: Vec<usize> = vec![];
         let cuts = self.cuts();
@@ -234,6 +237,7 @@ pub struct Block {
     pub heading: bool,
     pub depth: usize,
     pub sections: Vec<usize>,
+    pub group_id: usize,
     pub kind: String,
     pub table: Option<Table>,
     pub parent: String,
@@ -293,6 +297,25 @@ impl Table {
         })
     }
 }
+// В FB2 текст перед вложенными разделами хранится в первом безымянном разделе.
+// Показываем его на уровне родителя, не меняя XML.
+pub fn text_container(n: Node) -> bool {
+    n.has_tag_name((NS, "section"))
+        && n.attributes().len() == 0
+        && n.parent_element()
+            .is_some_and(|p| p.has_tag_name((NS, "section")))
+        && !n
+            .prev_siblings()
+            .skip(1)
+            .any(|p| p.has_tag_name((NS, "section")))
+        && n.next_sibling_element()
+            .is_some_and(|p| p.has_tag_name((NS, "section")))
+        && n.children().any(|c| c.has_tag_name((NS, "p")))
+        && !n
+            .children()
+            .any(|c| c.has_tag_name((NS, "title")) || c.has_tag_name((NS, "section")))
+}
+
 pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let root = doc.root_element();
@@ -301,6 +324,11 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
     {
         return Err("Нужен документ FB2 с разделом body".into());
     }
+    let containers: std::collections::HashSet<_> = root
+        .descendants()
+        .filter(|&n| text_container(n))
+        .map(|n| n.id())
+        .collect();
     let mut list = vec![];
     let mut until = 0;
     for n in root
@@ -321,7 +349,7 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
         let parent = n.parent_element().unwrap().tag_name().name();
         let depth = n
             .ancestors()
-            .filter(|a| a.has_tag_name((NS, "section")))
+            .filter(|a| a.has_tag_name((NS, "section")) && !containers.contains(&a.id()))
             .count();
         let heading = parent == "title";
         let kind = match tag {
@@ -341,16 +369,23 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
             images: n
                 .descendants()
                 .filter(|v| v.has_tag_name("image"))
-                .filter_map(|v| {
+                .map(|v| {
                     v.attribute(("http://www.w3.org/1999/xlink", "href"))
-                        .map(str::to_owned)
+                        .or_else(|| v.attribute("href"))
+                        .unwrap_or_default()
+                        .to_owned()
                 })
                 .collect(),
             range: n.range(),
             depth,
+            group_id: if matches!(tag, "table" | "image" | "subtitle") {
+                n.id().get() as usize
+            } else {
+                n.parent_element().unwrap().id().get() as usize
+            },
             sections: n
                 .ancestors()
-                .filter(|a| a.has_tag_name((NS, "section")))
+                .filter(|a| a.has_tag_name((NS, "section")) && !containers.contains(&a.id()))
                 .map(|a| a.id().get() as usize)
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -386,6 +421,33 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
     Ok(list)
 }
 
+impl Block {
+    // Пустая строка имеет собственный тег FB2, но редактируется как абзац.
+    pub fn refresh_line(&mut self) {
+        if self.rich.close.ends_with("empty-line>") {
+            if self.rich.text.is_empty() && self.rich.marks.is_empty() {
+                self.kind = "Интервал".into();
+                return;
+            }
+            self.rich.rename("p");
+        }
+        if self.kind == "Интервал" {
+            self.kind = self.paragraph_kind().into();
+        }
+    }
+
+    pub fn paragraph_kind(&self) -> &'static str {
+        match self.parent.as_str() {
+            "title" if self.depth > 0 => "Заголовок секции",
+            "title" => "Заголовок",
+            "cite" => "Цитата",
+            "epigraph" => "Эпиграф",
+            "annotation" => "Аннотация",
+            _ => "Текст",
+        }
+    }
+}
+
 pub fn sync(xml: &mut String, blocks: &mut [Block]) {
     if !blocks
         .iter()
@@ -402,6 +464,7 @@ pub fn sync(xml: &mut String, blocks: &mut [Block]) {
             s.push_str(&t.xml());
             t.changed = false;
         } else if b.rich.changed {
+            b.refresh_line();
             s.push_str(&b.rich.xml());
             b.rich.changed = false;
         } else {
@@ -482,6 +545,9 @@ impl Rich {
         if !self.text.is_empty() && !other.text.is_empty() {
             self.text.push(' ');
         }
+        self.append_inline(other);
+    }
+    pub fn append_inline(&mut self, other: Rich) {
         let start = self.text.len();
         self.text.push_str(&other.text);
         self.marks.extend(other.marks.into_iter().map(|mut m| {
@@ -654,6 +720,19 @@ fn replace_selected() {
 }
 
 impl Rich {
+    pub fn is_note(&self, r: Range<usize>) -> bool {
+        self.marks.iter().any(|m| {
+            if m.tag != "a" || m.span.start > r.start || m.span.end < r.end {
+                return false;
+            }
+            let link = Rich {
+                open: m.open.clone(),
+                ..Default::default()
+            };
+            link.attr("type")
+                .is_some_and(|a| link.open[a].split(['\'', '"']).nth(1) == Some("note"))
+        })
+    }
     pub fn href(&self, r: Range<usize>) -> Option<String> {
         let m = self
             .marks

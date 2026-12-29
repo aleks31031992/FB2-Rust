@@ -1,4 +1,5 @@
 use super::*;
+mod sections;
 use std::collections::{HashMap, HashSet};
 const TYPES: &[(&str, &str, usize, bool)] = &[
     ("body", "Части книги", 0, true),
@@ -23,6 +24,7 @@ const TYPES: &[(&str, &str, usize, bool)] = &[
 #[derive(Default)]
 struct Item {
     parent: Option<usize>,
+    section: Option<usize>,
     kind: usize,
     block: usize,
     cell: Option<(usize, usize)>,
@@ -38,6 +40,9 @@ pub struct Tree {
     hidden: HashSet<String>,
     loaded: bool,
     selected: Option<usize>,
+    marked: std::collections::BTreeSet<usize>,
+    anchor: Option<usize>,
+    keyboard: bool,
 }
 fn pref() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA")
@@ -57,6 +62,10 @@ impl Tree {
     }
     fn build(&mut self, xml: &str, blocks: &[Block], version: usize) {
         self.nodes.clear();
+        self.marked.clear();
+        self.anchor = None;
+        self.keyboard = false;
+        let mut section_index = 0;
         self.version = Some(version);
         self.selected = None;
         let Ok(d) = roxmltree::Document::parse(xml) else {
@@ -74,6 +83,13 @@ impl Tree {
             let Some(k) = TYPES.iter().position(|t| t.0 == tag) else {
                 continue;
             };
+            let section = (tag == "section").then(|| {
+                section_index += 1;
+                section_index - 1
+            });
+            if section.is_some() && text_container(n) {
+                continue;
+            }
             let block = blocks.partition_point(|b| b.range.end <= n.range().start);
             let Some(b) = blocks.get(block) else { continue };
             if b.range.start >= n.range().end {
@@ -86,6 +102,7 @@ impl Tree {
             counters[k] += 1;
             let mut item = Item {
                 parent,
+                section,
                 kind: k,
                 block,
                 ..Default::default()
@@ -230,11 +247,23 @@ impl Tree {
 impl Editor {
     pub fn tree_panel(&mut self, ctx: &Context) -> Option<usize> {
         let mut jump = None;
+        let mut movement = None;
+        let mut reorder = None;
+        struct Drag(usize);
+        let mut dropped = None;
+        let editable = !self.code && !self.description && !self.reparse;
         SidePanel::left("tree")
             .default_width(255.)
             .resizable(true)
             .show(ctx, |ui| {
                 let t = &mut self.tree;
+                if ui.input(|i| i.pointer.any_pressed()) {
+                    t.keyboard = false;
+                    if !ui.rect_contains_pointer(ui.max_rect()) {
+                        t.marked.clear();
+                        t.anchor = None;
+                    }
+                }
                 if !t.loaded {
                     t.hidden = pref()
                         .and_then(|p| std::fs::read(p).ok())
@@ -253,12 +282,62 @@ impl Editor {
                         }
                     });
                 });
+                let can_move = !self.code && !self.description && !t.marked.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    for (inward, label, tip) in [
+                        (false, "← Влево", "Вынести после родительской секции"),
+                        (true, "Вправо →", "Вложить в предыдущую секцию"),
+                    ] {
+                        if ui
+                            .add_enabled(
+                                can_move,
+                                Button::new(RichText::new(label).strong()).min_size(vec2(76., 24.)),
+                            )
+                            .hint_above(tip)
+                            .clicked()
+                        {
+                            movement = Some(inward);
+                        }
+                    }
+                    ui.small(format!("× {}", t.marked.len()))
+                        .hint_above("Shift — диапазон, Ctrl — отдельные секции");
+                });
+                ui.horizontal(|ui| {
+                    for (down, label, tip) in
+                        [(false, "↑ Выше", "Alt+↑"), (true, "↓ Ниже", "Alt+↓")]
+                    {
+                        if ui
+                            .add_enabled(can_move, Button::new(label).min_size(vec2(76., 23.)))
+                            .hint_above(tip)
+                            .clicked()
+                        {
+                            reorder = Some(down);
+                        }
+                    }
+                });
+                if can_move && t.keyboard && ui.memory(|m| m.focused().is_none()) {
+                    movement = ui.input_mut(|input| {
+                        if input.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                            reorder = Some(false);
+                        }
+                        if input.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                            reorder = Some(true);
+                        }
+                        if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                            Some(true)
+                        } else if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                            Some(false)
+                        } else {
+                            movement
+                        }
+                    });
+                }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("⊞").on_hover_text("Раскрыть всё").clicked() {
+                    if ui.small_button("⊞").hint_above("Раскрыть всё").clicked() {
                         t.closed.clear();
                     }
-                    if ui.small_button("⊟").on_hover_text("Свернуть всё").clicked() {
+                    if ui.small_button("⊟").hint_above("Свернуть всё").clicked() {
                         t.closed = (0..t.nodes.len()).collect();
                         self.tree_filter.clear();
                     }
@@ -292,6 +371,8 @@ impl Editor {
                     });
                     if ui.small_button("К курсору").clicked() {
                         self.tree_filter.clear();
+                        t.marked.clear();
+                        t.anchor = None;
                         t.selected = t.nodes.iter().rposition(|n| {
                             n.block <= self.sel.index
                                 && !t.hidden.contains(TYPES[n.kind].0)
@@ -325,17 +406,25 @@ impl Editor {
                     self.code = false;
                     self.description = true;
                 }
-                for cover in &self.covers {
+                for (tab, cover) in &self.covers {
+                    let label = if *tab == 0 {
+                        "Обложка"
+                    } else {
+                        "Обложка оригинала"
+                    };
                     if ui
-                        .selectable_label(false, format!("Обложка  {cover}"))
+                        .selectable_label(false, format!("{label}  {cover}"))
                         .clicked()
                     {
                         sync(&mut self.xml, &mut self.blocks);
                         self.code = false;
+                        self.meta_tab = *tab;
                         self.description = true;
                     }
                 }
                 let rows = t.rows(&self.blocks, &self.tree_filter.to_lowercase());
+                t.marked
+                    .retain(|i| rows.binary_search_by_key(i, |r| r.0).is_ok());
                 let mut area = ScrollArea::vertical().id_salt("blocks");
                 if t.reveal {
                     if let Some(j) = rows.iter().position(|r| Some(r.0) == t.selected) {
@@ -357,7 +446,30 @@ impl Editor {
                                 && t.nodes[i].cell.is_none_or(|c| self.sel.cell == Some(c))
                         })
                     });
+                let mut picked_row = None;
                 area.show_rows(ui, 20., rows.len(), |ui, range| {
+                    if DragAndDrop::has_payload_of_type::<Drag>(ctx) {
+                        let clip = ui.clip_rect();
+                        if let Some(pos) = ui
+                            .input(|i| i.pointer.interact_pos())
+                            .filter(|p| clip.contains(*p))
+                        {
+                            let direction = if pos.y < clip.top() + 18. {
+                                1.
+                            } else if pos.y > clip.bottom() - 18. {
+                                -1.
+                            } else {
+                                0.
+                            };
+                            if direction != 0. {
+                                ui.scroll_with_delta(vec2(
+                                    0.,
+                                    direction * ui.input(|i| i.stable_dt.min(0.05)) * 320.,
+                                ));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
                     for &(i, depth, branch) in &rows[range] {
                         ui.push_id(i, |ui| {
                             ui.horizontal(|ui| {
@@ -379,7 +491,11 @@ impl Editor {
                                     ui.add_space(16.);
                                 }
                                 let n = &t.nodes[i];
-                                let picked = active == Some(i) && !self.description;
+                                let picked = if t.marked.is_empty() {
+                                    active == Some(i) && !self.description
+                                } else {
+                                    t.marked.contains(&i)
+                                };
                                 let icon = TYPES[n.kind].2
                                     + if picked {
                                         2
@@ -396,13 +512,69 @@ impl Editor {
                                             &caption,
                                         )
                                         .frame(false)
+                                        .sense(if editable && n.section.is_some() {
+                                            Sense::click_and_drag()
+                                        } else {
+                                            Sense::click()
+                                        })
                                         .selected(picked)
                                         .truncate(),
                                     )
-                                    .on_hover_text(&caption);
+                                    .hint_above(&caption);
+                                if let Some(target) = n.section.filter(|_| editable) {
+                                    use sections::Placement;
+                                    response.dnd_set_drag_payload(Drag(self.version));
+                                    if response.drag_started() && !t.marked.contains(&i) {
+                                        picked_row = Some((i, Modifiers::NONE));
+                                    }
+                                    if response
+                                        .dnd_hover_payload::<Drag>()
+                                        .is_some_and(|d| d.0 == self.version)
+                                        && !t.marked.contains(&i)
+                                    {
+                                        let r = response.rect;
+                                        let y = ui.input(|k| {
+                                            k.pointer.interact_pos().unwrap_or(r.center()).y
+                                        });
+                                        let f = (y - r.top()) / r.height();
+                                        let position = if f < 0.25 {
+                                            Placement::Before
+                                        } else if f > 0.75 {
+                                            Placement::After
+                                        } else {
+                                            Placement::Inside
+                                        };
+                                        let stroke =
+                                            Stroke::new(2_f32, ui.visuals().selection.stroke.color);
+                                        match position {
+                                            Placement::Inside => {
+                                                ui.painter().rect_stroke(
+                                                    r,
+                                                    3.,
+                                                    stroke,
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
+                                            _ => {
+                                                ui.painter().hline(
+                                                    r.x_range(),
+                                                    if position == Placement::Before {
+                                                        r.top()
+                                                    } else {
+                                                        r.bottom()
+                                                    },
+                                                    stroke,
+                                                );
+                                            }
+                                        }
+                                        if response.dnd_release_payload::<Drag>().is_some() {
+                                            dropped = Some((target, position));
+                                        }
+                                    }
+                                }
                                 if response.clicked() {
+                                    picked_row = Some((i, ui.input(|input| input.modifiers)));
                                     jump = Some((n.block, n.cell));
-                                    t.selected = Some(i);
                                 }
                                 if branch && response.double_clicked() {
                                     t.toggle(i);
@@ -411,7 +583,31 @@ impl Editor {
                         });
                     }
                 });
+                if let Some((row, modifiers)) = picked_row {
+                    t.pick(row, modifiers, &rows);
+                    t.keyboard = !t.marked.is_empty();
+                    if t.keyboard {
+                        ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                    }
+                }
             });
+        if let Some(result) = dropped
+            .map(|(target, position)| self.drop_sections(target, position))
+            .or_else(|| reorder.map(|down| self.reorder_sections(down)))
+            .or_else(|| movement.map(|inward| self.move_sections(inward)))
+        {
+            match result {
+                Ok(i) => {
+                    self.tree.keyboard = true;
+                    return Some(i);
+                }
+                Err(e) => self.message = e,
+            }
+        }
         if let Some((i, cell)) = jump {
             self.sel = book::Selection {
                 index: i,
@@ -427,12 +623,12 @@ impl Editor {
             {
                 self.sel.cell = Some((0, 0));
             }
-            self.go = self.sel.cell.is_some();
+            self.go = self.sel.cell.is_some() && !self.tree.keyboard;
             self.anchor = None;
             self.description = false;
             self.code = false;
-            if self.blocks[i].kind == "Интервал" {
-                ctx.memory_mut(|m| m.request_focus(Id::new("interval")));
+            if !self.tree.keyboard && self.blocks[i].kind == "Интервал" {
+                self.go = true;
             }
             Some(i)
         } else {
