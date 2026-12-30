@@ -6,11 +6,13 @@
 #include <QInputDialog>
 #include <QMainWindow>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSplitter>
 #include <QTextEdit>
+#include <QTextBlock>
 #include <QTreeWidget>
 
 class MainWindow final : public QMainWindow {
@@ -36,7 +38,9 @@ public:
         add(menu, QStringLiteral("Сохранить как…"), QKeySequence::SaveAs, &MainWindow::saveAs);
         add(menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         menu->addSeparator();
-        add(menu, QStringLiteral("Выход"), QKeySequence::Quit, &QWidget::close);
+        QAction *quit = menu->addAction(QStringLiteral("Выход"));
+        quit->setShortcut(QKeySequence::Quit);
+        connect(quit, &QAction::triggered, this, [this] { close(); });
         connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
