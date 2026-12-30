@@ -51,7 +51,9 @@ jobs:
         run: |
           cmake --build qt-shell/build --config Release --verbose 2>&1 | Tee-Object qt-build.log
           if ($LASTEXITCODE -ne 0) {
-            Get-Content qt-build.log | ForEach-Object { Write-Host "::error::$_" }
+            $diagnostics = Select-String -Path qt-build.log -Pattern 'error C[0-9]+|fatal error|error LNK[0-9]+|CMake Error|undefined reference|unresolved external'
+            if ($diagnostics) { $diagnostics | ForEach-Object { Write-Host "::error::$($_.Line)" } }
+            else { Get-Content qt-build.log -Tail 30 | ForEach-Object { Write-Host "::error::$_" } }
             exit $LASTEXITCODE
           }
 
