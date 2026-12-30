@@ -1,16 +1,126 @@
+#include <QAction>
 #include <QApplication>
+#include <QCloseEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QInputDialog>
 #include <QMainWindow>
+#include <QMenu>
+#include <QMessageBox>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSplitter>
 #include <QTextEdit>
+#include <QTreeWidget>
+
+class MainWindow final : public QMainWindow {
+public:
+    MainWindow() {
+        tree_ = new QTreeWidget;
+        tree_->setHeaderLabel(QStringLiteral("Секции"));
+        tree_->setMinimumWidth(240);
+        editor_ = new QTextEdit;
+        editor_->setAcceptRichText(false);
+
+        auto *splitter = new QSplitter;
+        splitter->addWidget(tree_);
+        splitter->addWidget(editor_);
+        splitter->setStretchFactor(1, 1);
+        setCentralWidget(splitter);
+        resize(1100, 760);
+        setWindowTitle(QStringLiteral("FB2 Rust — Qt 6"));
+
+        QMenu *menu = menuBar()->addMenu(QStringLiteral("Файл"));
+        add(menu, QStringLiteral("Открыть…"), QKeySequence::Open, &MainWindow::open);
+        add(menu, QStringLiteral("Сохранить"), QKeySequence::Save, &MainWindow::save);
+        add(menu, QStringLiteral("Сохранить как…"), QKeySequence::SaveAs, &MainWindow::saveAs);
+        add(menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
+        menu->addSeparator();
+        add(menu, QStringLiteral("Выход"), QKeySequence::Quit, &QWidget::close);
+        connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
+        connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
+            if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
+        });
+    }
+
+protected:
+    void closeEvent(QCloseEvent *event) override {
+        if (!dirty_) { event->accept(); return; }
+        const auto choice = QMessageBox::question(this, QStringLiteral("Сохранение"), QStringLiteral("Сохранить изменения?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        if (choice == QMessageBox::Save) { save(); event->accept(); }
+        else if (choice == QMessageBox::Discard) event->accept();
+        else event->ignore();
+    }
+
+private:
+    void add(QMenu *menu, const QString &label, QKeySequence shortcut, void (MainWindow::*slot)()) {
+        QAction *action = menu->addAction(label);
+        action->setShortcut(shortcut);
+        connect(action, &QAction::triggered, this, slot);
+    }
+
+    void open() {
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Открыть FB2"), QString(), QStringLiteral("FB2 (*.fb2);;Все файлы (*.*)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
+        editor_->setPlainText(QString::fromUtf8(file.readAll()));
+        path_ = path;
+        dirty_ = false;
+        rebuildTree();
+        setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
+    }
+
+    void save() { if (path_.isEmpty()) saveAs(); else write(path_); }
+    void saveAs() {
+        const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Сохранить FB2"), QString(), QStringLiteral("FB2 (*.fb2);;Все файлы (*.*)"));
+        if (!path.isEmpty()) { path_ = path; write(path); }
+    }
+    void write(const QString &path) {
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
+        file.write(editor_->toPlainText().toUtf8());
+        if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
+        else dirty_ = false;
+    }
+    void findText() {
+        bool ok = false;
+        const QString needle = QInputDialog::getText(this, QStringLiteral("Найти"), QStringLiteral("Текст:"), QLineEdit::Normal, lastFind_, &ok);
+        if (!ok || needle.isEmpty()) return;
+        lastFind_ = needle;
+        if (!editor_->find(needle)) { editor_->moveCursor(QTextCursor::Start); editor_->find(needle); }
+    }
+    void rebuildTree() {
+        tree_->clear();
+        const QString text = editor_->toPlainText();
+        QRegularExpression section(QStringLiteral("<section\\b"), QRegularExpression::CaseInsensitiveOption);
+        auto matches = section.globalMatch(text);
+        int number = 1;
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            auto *item = new QTreeWidgetItem;
+            item->setText(0, QStringLiteral("Секция %1").arg(number++));
+            item->setData(0, Qt::UserRole, text.left(match.capturedStart()).count('\n'));
+            tree_->addTopLevelItem(item);
+        }
+        if (tree_->topLevelItemCount() == 0) {
+            auto *item = new QTreeWidgetItem;
+            item->setText(0, QStringLiteral("Текст документа"));
+            tree_->addTopLevelItem(item);
+        }
+    }
+
+    QTreeWidget *tree_ = nullptr;
+    QTextEdit *editor_ = nullptr;
+    QString path_;
+    QString lastFind_;
+    bool dirty_ = false;
+};
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    QMainWindow window;
-    QTextEdit editor(&window);
-    editor.setAcceptRichText(false);
-    editor.setPlaceholderText(QStringLiteral("FB2 Rust — Qt 6"));
-    window.setCentralWidget(&editor);
-    window.resize(1100, 760);
-    window.setWindowTitle(QStringLiteral("FB2 Rust — Qt 6"));
+    MainWindow window;
     window.show();
     return app.exec();
 }
