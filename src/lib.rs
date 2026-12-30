@@ -477,6 +477,54 @@ pub fn sync(xml: &mut String, blocks: &mut [Block]) {
     *xml = s;
 }
 
+/// Minimal stable C ABI used by the Qt front end during migration.
+/// Lines in the returned document correspond one-to-one with editable FB2 blocks.
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let text = blocks.iter().map(|b| b.rich.text.replace(['\n', '\r'], " ")).collect::<Vec<_>>().join("\n");
+        CString::new(text).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let edited = CStr::from_ptr(text).to_str().ok()?;
+        let mut blocks = parse(&source).ok()?;
+        let lines = edited.split('\n').collect::<Vec<_>>();
+        if lines.len() != blocks.len() { return None; }
+        for (block, line) in blocks.iter_mut().zip(lines) {
+            let value = line.trim_end_matches('\r');
+            if block.rich.text != value {
+                let old = block.rich.text.chars().collect::<Vec<_>>();
+                let new = value.chars().collect::<Vec<_>>();
+                let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+                let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b).count();
+                block.rich.delete_char_range(prefix..old.len() - suffix);
+                block.rich.insert_text(&new[prefix..new.len() - suffix].iter().collect::<String>(), prefix);
+            }
+        }
+        sync(&mut source, &mut blocks);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_string_free(value: *mut std::ffi::c_char) {
+    if !value.is_null() { drop(std::ffi::CString::from_raw(value)); }
+}
+
 impl Rich {
     pub fn id_value(&self) -> Option<String> {
         self.attr("id")

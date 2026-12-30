@@ -15,6 +15,10 @@
 #include <QTextBlock>
 #include <QTreeWidget>
 
+extern "C" char *fb2_rust_render(const char *xml);
+extern "C" char *fb2_rust_update(const char *xml, const char *text);
+extern "C" void fb2_rust_string_free(char *value);
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
@@ -69,7 +73,11 @@ private:
         if (path.isEmpty()) return;
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
-        editor_->setPlainText(QString::fromUtf8(file.readAll()));
+        xml_ = QString::fromUtf8(file.readAll());
+        char *rendered = fb2_rust_render(xml_.toUtf8().constData());
+        if (!rendered) { QMessageBox::warning(this, QStringLiteral("Ошибка FB2"), QStringLiteral("Не удалось прочитать структуру книги")); return; }
+        editor_->setPlainText(QString::fromUtf8(rendered));
+        fb2_rust_string_free(rendered);
         path_ = path;
         dirty_ = false;
         rebuildTree();
@@ -82,11 +90,17 @@ private:
         if (!path.isEmpty()) { path_ = path; write(path); }
     }
     void write(const QString &path) {
+        const QByteArray xml_bytes = xml_.toUtf8();
+        const QByteArray text_bytes = editor_->toPlainText().toUtf8();
+        char *updated = fb2_rust_update(xml_bytes.constData(), text_bytes.constData());
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Число или порядок блоков изменились. Сохранение отменено.")); return; }
+        const QString updated_xml = QString::fromUtf8(updated);
         QSaveFile file(path);
-        if (!file.open(QIODevice::WriteOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
-        file.write(editor_->toPlainText().toUtf8());
+        if (!file.open(QIODevice::WriteOnly)) { fb2_rust_string_free(updated); QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
+        file.write(updated);
+        fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
-        else dirty_ = false;
+        else { xml_ = updated_xml; dirty_ = false; }
     }
     void findText() {
         bool ok = false;
@@ -118,6 +132,7 @@ private:
     QTreeWidget *tree_ = nullptr;
     QTextEdit *editor_ = nullptr;
     QString path_;
+    QString xml_;
     QString lastFind_;
     bool dirty_ = false;
 };
