@@ -87,8 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $package = 'FB2-Rust-Qt-Windows-x64'
           New-Item -ItemType Directory -Force $package | Out-Null
-          Copy-Item 'qt-shell/build/Release/fb2-rust-qt.exe' $package
-          Get-ChildItem 'qt-shell/build/Release' -File | Where-Object { $_.Name -ne 'fb2-rust-qt.exe' } | Copy-Item -Destination $package
+          Copy-Item 'qt-shell/build/Release/*' $package -Recurse -Force
           Copy-Item 'README.md', 'Инструкция-0.9.txt' $package
           @'
           @echo off
