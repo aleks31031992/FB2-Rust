@@ -7,6 +7,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QToolBar>
+#include <QDockWidget>
+#include <QTabWidget>
+#include <QLabel>
+#include <QStatusBar>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
@@ -20,6 +25,7 @@
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
+extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -53,6 +59,32 @@ public:
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
         });
+        QMenu *format_menu = menuBar()->addMenu(QStringLiteral("Формат"));
+        addFormatAction(format_menu, QStringLiteral("Полужирный"), QKeySequence::Bold, "strong");
+        addFormatAction(format_menu, QStringLiteral("Курсив"), QKeySequence::Italic, "emphasis");
+        addFormatAction(format_menu, QStringLiteral("Зачёркнутый"), QKeySequence(), "strikethrough");
+        QToolBar *format_bar = addToolBar(QStringLiteral("Форматирование"));
+        format_bar->setMovable(false);
+        addFormatAction(format_bar, QStringLiteral("Ж"), QKeySequence::Bold, "strong");
+        addFormatAction(format_bar, QStringLiteral("К"), QKeySequence::Italic, "emphasis");
+        addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
+        auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
+        auto *tabs = new QTabWidget(dock);
+        auto *block_info = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
+        block_info->setWordWrap(true);
+        block_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        tabs->addTab(block_info, QStringLiteral("Блок"));
+        auto *book_info = new QLabel(QStringLiteral("Редактор FB2 · движок обработки на Rust"), tabs);
+        book_info->setWordWrap(true);
+        book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        tabs->addTab(book_info, QStringLiteral("Книга"));
+        dock->setWidget(tabs);
+        addDockWidget(Qt::RightDockWidgetArea, dock);
+        statusBar()->showMessage(QStringLiteral("Готово"));
+        connect(editor_, &QTextEdit::cursorPositionChanged, this, [this] {
+            statusBar()->showMessage(QStringLiteral("Блок %1 · позиция %2")
+                .arg(editor_->textCursor().blockNumber() + 1).arg(editor_->textCursor().positionInBlock() + 1));
+        });
     }
 
 protected:
@@ -70,6 +102,38 @@ private:
         QAction *action = menu->addAction(label);
         action->setShortcut(shortcut);
         connect(action, &QAction::triggered, this, slot);
+    }
+
+    void addFormatAction(QMenu *menu, const QString &label, QKeySequence shortcut, const char *tag) {
+        QAction *action = menu->addAction(label);
+        if (!shortcut.isEmpty()) action->setShortcut(shortcut);
+        connect(action, &QAction::triggered, this, [this, tag] { formatSelection(tag); });
+    }
+    void addFormatAction(QToolBar *bar, const QString &label, QKeySequence shortcut, const char *tag) {
+        QAction *action = bar->addAction(label);
+        if (!shortcut.isEmpty()) action->setShortcut(shortcut);
+        connect(action, &QAction::triggered, this, [this, tag] { formatSelection(tag); });
+    }
+
+    void formatSelection(const char *tag) {
+        QTextCursor cursor = editor_->textCursor();
+        if (!cursor.hasSelection() || cursor.blockNumber() != editor_->document()->findBlock(cursor.selectionEnd()).blockNumber()) {
+            statusBar()->showMessage(QStringLiteral("Выделите фрагмент внутри одного абзаца"), 3500);
+            return;
+        }
+        const QTextBlock block = cursor.block();
+        const int start_chars = cursor.selectionStart() - block.position();
+        const int end_chars = cursor.selectionEnd() - block.position();
+        const auto text = block.text();
+        const size_t start = static_cast<size_t>(text.left(start_chars).toUtf8().size());
+        const size_t end = static_cast<size_t>(text.left(end_chars).toUtf8().size());
+        const QByteArray source = xml_.toUtf8();
+        char *formatted = fb2_rust_format(source.constData(), static_cast<size_t>(block.blockNumber()), start, end, tag);
+        if (!formatted) { statusBar()->showMessage(QStringLiteral("Форматирование этого блока недоступно"), 3500); return; }
+        xml_ = QString::fromUtf8(formatted);
+        fb2_rust_string_free(formatted);
+        dirty_ = true;
+        statusBar()->showMessage(QStringLiteral("Форматирование применено · не забудьте сохранить"), 3500);
     }
 
     void open() {

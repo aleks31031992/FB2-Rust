@@ -508,6 +508,30 @@ pub unsafe extern "C" fn fb2_rust_outline(xml: *const std::ffi::c_char) -> *mut 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_format(
+    xml: *const std::ffi::c_char,
+    index: usize,
+    start: usize,
+    end: usize,
+    tag: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || tag.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let tag = CStr::from_ptr(tag).to_str().ok()?;
+        if !matches!(tag, "strong" | "emphasis" | "underline" | "strikethrough" | "sub" | "sup") { return None; }
+        let mut blocks = parse(&source).ok()?;
+        let block = blocks.get_mut(index)?;
+        if block.table.is_some() || start >= end || end > block.rich.text.len() { return None; }
+        block.rich.format(start..end, tag);
+        sync(&mut source, &mut blocks);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }
