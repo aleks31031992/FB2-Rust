@@ -508,6 +508,51 @@ pub unsafe extern "C" fn fb2_rust_outline(xml: *const std::ffi::c_char) -> *mut 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let title = doc.descendants().find(|n| n.has_tag_name((NS, "book-title")))
+            .map(|n| n.text().unwrap_or_default()).unwrap_or_default();
+        let language = doc.descendants().find(|n| n.has_tag_name((NS, "lang")))
+            .map(|n| n.text().unwrap_or_default()).unwrap_or_default();
+        let authors = doc.descendants().filter(|n| n.has_tag_name((NS, "author")))
+            .map(|a| a.children().filter(|n| n.is_element()).filter_map(|n| n.text())
+                .collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+        let genres = doc.descendants().filter(|n| n.has_tag_name((NS, "genre")))
+            .filter_map(|n| n.text()).collect::<Vec<_>>();
+        CString::new(serde_json::json!({"title":title,"language":language,"authors":authors,"genres":genres}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_set_metadata(xml: *const std::ffi::c_char, title: *const std::ffi::c_char, language: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || title.is_null() || language.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let title = CStr::from_ptr(title).to_str().ok()?;
+        let language = CStr::from_ptr(language).to_str().ok()?;
+        let doc = roxmltree::Document::parse(&source).ok()?;
+        let mut edits = Vec::new();
+        for (tag, value) in [("book-title", title), ("lang", language)] {
+            let node = doc.descendants().find(|n| n.has_tag_name((NS, tag)))?;
+            let raw = &source[node.range()];
+            let content_start = node.range().start + raw.find('>')? + 1;
+            let content_end = node.range().start + raw.rfind("</")?;
+            let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            edits.push((content_start..content_end, escaped));
+        }
+        for (range, value) in edits.into_iter().rev() { source.replace_range(range, &value); }
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_format(
     xml: *const std::ffi::c_char,
     index: usize,

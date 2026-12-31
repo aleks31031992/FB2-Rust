@@ -9,6 +9,10 @@
 #include <QJsonObject>
 #include <QToolBar>
 #include <QDockWidget>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
 #include <QTabWidget>
 #include <QLabel>
 #include <QStatusBar>
@@ -25,6 +29,8 @@
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
+extern "C" char *fb2_rust_metadata(const char *xml);
+extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
@@ -78,13 +84,16 @@ public:
         addFormatAction(format_bar, QStringLiteral("Ж"), QKeySequence::Bold, "strong");
         addFormatAction(format_bar, QStringLiteral("К"), QKeySequence::Italic, "emphasis");
         addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
+        QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
+        add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
         block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
         block_info_->setWordWrap(true);
         block_info_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
         tabs->addTab(block_info_, QStringLiteral("Блок"));
-        auto *book_info = new QLabel(QStringLiteral("Редактор FB2 · движок обработки на Rust"), tabs);
+        book_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть её данные."), tabs);
+        auto *book_info = book_info_;
         book_info->setWordWrap(true);
         book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
         tabs->addTab(book_info, QStringLiteral("Книга"));
@@ -160,6 +169,7 @@ private:
         editor_->setPlainText(QString::fromUtf8(rendered));
         fb2_rust_string_free(rendered);
         rebuildTree();
+        updateBookInfo();
         path_ = path;
         dirty_ = false;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
@@ -209,6 +219,48 @@ private:
         cursor.endEditBlock();
         statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
     }
+    void updateBookInfo() {
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_metadata(source.constData());
+        if (!raw) { book_info_->setText(QStringLiteral("Нет данных книги.")); return; }
+        const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        QStringList authors;
+        for (const auto &author : info.value("authors").toArray()) authors << author.toString();
+        QStringList genres;
+        for (const auto &genre : info.value("genres").toArray()) genres << genre.toString();
+        book_info_->setText(QStringLiteral("Заглавие: %1\n\nАвторы: %2\n\nЖанры: %3\n\nЯзык: %4")
+            .arg(info.value("title").toString(), authors.join(QStringLiteral("; ")), genres.join(QStringLiteral(", ")), info.value("language").toString()));
+    }
+    void editBookInfo() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте FB2-файл"), 3000); return; }
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_metadata(source.constData());
+        if (!raw) return;
+        const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Данные книги"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *title = new QLineEdit(info.value("title").toString(), &dialog);
+        auto *language = new QLineEdit(info.value("language").toString(), &dialog);
+        layout->addRow(QStringLiteral("Заглавие:"), title);
+        layout->addRow(QStringLiteral("Язык:"), language);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        dialog.resize(480, 150);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const QByteArray title_utf8 = title->text().toUtf8();
+        const QByteArray language_utf8 = language->text().toUtf8();
+        char *updated = fb2_rust_set_metadata(source.constData(), title_utf8.constData(), language_utf8.constData());
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Данные книги"), QStringLiteral("Не удалось обновить метаданные FB2.")); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        updateBookInfo();
+    }
     void rebuildTree() {
         tree_->clear();
         const QByteArray source = xml_.toUtf8();
@@ -238,6 +290,7 @@ private:
     QString xml_;
     QString lastFind_;
     QLabel *block_info_ = nullptr;
+    QLabel *book_info_ = nullptr;
     bool dirty_ = false;
 };
 
