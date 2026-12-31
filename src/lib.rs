@@ -1,4 +1,5 @@
 pub mod check;
+pub mod script_engine;
 use eframe::egui::TextBuffer;
 use roxmltree::Node;
 use std::ops::Range;
@@ -920,6 +921,30 @@ pub unsafe extern "C" fn fb2_rust_link_target(
         let target = blocks.iter().position(|block| block.range.contains(&position)
             || block.range.start == position)?;
         CString::new(target.to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_run_script(
+    xml: *const std::ffi::c_char,
+    path: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || path.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let path_text = CStr::from_ptr(path).to_str().ok()?;
+        let path = std::path::Path::new(path_text);
+        let bytes = std::fs::read(path).ok()?;
+        let script = String::from_utf8(bytes).unwrap_or_else(|error| {
+            encoding_rs::WINDOWS_1251.decode(error.as_bytes()).0.into_owned()
+        });
+        let result = match script_engine::execute(source, &script) {
+            Ok((xml, message)) => serde_json::json!({"ok":true,"xml":xml,"message":message}),
+            Err(error) => serde_json::json!({"ok":false,"error":error}),
+        };
+        CString::new(result.to_string()).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }

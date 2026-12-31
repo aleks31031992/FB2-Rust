@@ -57,7 +57,7 @@ fn project(xml: &str, n: roxmltree::Node) -> Value {
     let children = n.children().map(|c| project(xml, c)).collect::<Vec<_>>();
     json!([tag, class, attrs, open, close, children])
 }
-fn execute(xml: &str, script: &str) -> Result<(String, String), String> {
+pub fn execute(xml: &str, script: &str) -> Result<(String, String), String> {
     let d = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let bodies: Vec<_> = d
         .root_element()

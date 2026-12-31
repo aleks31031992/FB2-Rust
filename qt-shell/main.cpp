@@ -4,6 +4,9 @@
 #include <QDate>
 #include <QCloseEvent>
 #include <QFile>
+#include <QFileInfo>
+#include <QFileIconProvider>
+#include <QDir>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -60,6 +63,7 @@
 #include <QFontDatabase>
 #include <QHash>
 #include <QScrollArea>
+#include <QSettings>
 #include <functional>
 #include <utility>
 
@@ -80,6 +84,7 @@ extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, si
 extern "C" char *fb2_rust_set_link(const char *xml, size_t index, size_t start, size_t end, const char *href, bool note);
 extern "C" char *fb2_rust_link_data(const char *xml, size_t index, size_t start, size_t end);
 extern "C" char *fb2_rust_link_target(const char *xml, size_t index, size_t start, size_t end);
+extern "C" char *fb2_rust_run_script(const char *xml, const char *path);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -262,6 +267,11 @@ public:
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
+        add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        script_folders_ = settings.value(QStringLiteral("scriptFolders")).toStringList();
+        script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
+        connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
@@ -840,6 +850,112 @@ private:
                 ? QStringLiteral("Документ не прошёл проверку схемы FB2.") : details);
         }
     }
+    void saveScriptFolders() {
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        settings.setValue(QStringLiteral("scriptFolders"), script_folders_);
+    }
+    void connectScriptFolder() {
+        const QString path = QFileDialog::getExistingDirectory(this, QStringLiteral("Подключить папку скриптов"));
+        if (path.isEmpty()) return;
+        const QString clean_path = QDir::cleanPath(path);
+        if (!script_folders_.contains(clean_path)) script_folders_.append(clean_path);
+        saveScriptFolders();
+    }
+    void manageScriptFolders() {
+        QMessageBox dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Папки скриптов"));
+        dialog.setText(QStringLiteral("Подключённые папки формируют меню «Скрипты»."));
+        auto *add_folder = dialog.addButton(QStringLiteral("Добавить папку…"), QMessageBox::ActionRole);
+        auto *remove_folder = dialog.addButton(QStringLiteral("Отключить папку…"), QMessageBox::ActionRole);
+        dialog.addButton(QMessageBox::Close);
+        dialog.exec();
+        if (dialog.clickedButton() == add_folder) connectScriptFolder();
+        else if (dialog.clickedButton() == remove_folder) disconnectScriptFolder();
+    }
+    void disconnectScriptFolder() {
+        if (script_folders_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Нет подключённых папок скриптов"), 3000); return; }
+        bool ok = false;
+        const QString path = QInputDialog::getItem(this, QStringLiteral("Отключить папку скриптов"),
+            QStringLiteral("Папка:"), script_folders_, 0, false, &ok);
+        if (!ok) return;
+        script_folders_.removeAll(path);
+        saveScriptFolders();
+    }
+    void addScriptsFromFolder(QMenu *menu, const QString &path, int depth = 0) {
+        if (depth > 16) return;
+        const QDir directory(path);
+        const QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+            QDir::DirsFirst | QDir::Name);
+        QFileIconProvider icons;
+        for (const QFileInfo &entry : entries) {
+            if (entry.isDir()) {
+                auto *folder = menu->addMenu(icons.icon(entry), entry.fileName());
+                addScriptsFromFolder(folder, entry.absoluteFilePath(), depth + 1);
+            } else if (entry.isFile() && entry.suffix().compare(QStringLiteral("js"), Qt::CaseInsensitive) == 0) {
+                QAction *script = menu->addAction(icons.icon(entry), entry.completeBaseName());
+                const QString file_path = entry.absoluteFilePath();
+                connect(script, &QAction::triggered, this, [this, file_path] { runScript(file_path); });
+            }
+        }
+    }
+    void rebuildScriptMenu() {
+        script_menu_->clear();
+        QFileIconProvider icons;
+        for (const QString &path : script_folders_) {
+            const QFileInfo folder_info(path);
+            const QString title = folder_info.fileName().isEmpty() ? path : folder_info.fileName();
+            auto *folder = script_menu_->addMenu(icons.icon(folder_info), title);
+            addScriptsFromFolder(folder, path);
+        }
+    }
+    void runScript(const QString &path) {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
+        QString source = source_mode_ ? xml_editor_->toPlainText() : xml_;
+        if (!source_mode_) {
+            const QByteArray old_xml = source.toUtf8();
+            const QByteArray text = editor_->toPlainText().toUtf8();
+            char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+            if (!synced) { QMessageBox::warning(this, QStringLiteral("Скрипт"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+            source = QString::fromUtf8(synced);
+            fb2_rust_string_free(synced);
+        }
+        const QByteArray source_bytes = source.toUtf8();
+        const QByteArray script_path = path.toUtf8();
+        char *raw = fb2_rust_run_script(source_bytes.constData(), script_path.constData());
+        if (!raw) { QMessageBox::warning(this, QStringLiteral("Скрипт"), QStringLiteral("Не удалось прочитать или запустить скрипт.")); return; }
+        const auto result = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        if (!result.value("ok").toBool()) {
+            QMessageBox::warning(this, QStringLiteral("Ошибка скрипта"), result.value("error").toString());
+            return;
+        }
+        const QString updated_xml = result.value("xml").toString();
+        const QByteArray updated_bytes = updated_xml.toUtf8();
+        char *rendered = fb2_rust_render(updated_bytes.constData());
+        if (!rendered) { QMessageBox::warning(this, QStringLiteral("Скрипт"), QStringLiteral("Результат скрипта не является корректной книгой FB2.")); return; }
+        const QString text = QString::fromUtf8(rendered);
+        fb2_rust_string_free(rendered);
+        const int old_block = editor_->textCursor().blockNumber();
+        const int old_column = editor_->textCursor().positionInBlock();
+        xml_ = updated_xml;
+        source_mode_ = false;
+        loading_source_ = true;
+        editor_->setPlainText(text);
+        loading_source_ = false;
+        editor_stack_->setCurrentWidget(editor_);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, old_block, editor_->document()->blockCount() - 1));
+        QTextCursor cursor(block);
+        cursor.setPosition(block.position() + qMin(old_column, block.text().size()));
+        editor_->setTextCursor(cursor);
+        dirty_ = true;
+        rebuildTree();
+        refreshBlockInfo();
+        updateBookInfo();
+        refreshDescriptionFields();
+        const QString message = result.value("message").toString();
+        statusBar()->showMessage(message.isEmpty() ? QStringLiteral("Скрипт выполнен · сохраните книгу") : message, 6000);
+    }
+
     void chooseImageAttachment() {
         const int block = editor_->textCursor().blockNumber();
         if (block < 0 || block >= block_info_data_.size()
@@ -1066,6 +1182,8 @@ private:
     QPlainTextEdit *annotation_editor_ = nullptr;
     QPlainTextEdit *history_editor_ = nullptr;
     QTabWidget *property_tabs_ = nullptr;
+    QMenu *script_menu_ = nullptr;
+    QStringList script_folders_;
     QWidget *table_page_ = nullptr;
     QTableWidget *table_editor_ = nullptr;
     int table_block_ = -1;
