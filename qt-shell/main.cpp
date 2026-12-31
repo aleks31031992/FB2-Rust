@@ -43,6 +43,13 @@
 #include <QTextBlock>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QHeaderView>
+#include <QSignalBlocker>
+#include <QGridLayout>
+#include <QPair>
+#include <QVector>
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
@@ -50,6 +57,9 @@ extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
 extern "C" char *fb2_rust_image_list(const char *xml);
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
+extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
+extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
@@ -151,6 +161,38 @@ public:
         tabs->addTab(history_editor_, QStringLiteral("История"));
         connect(annotation_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         connect(history_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
+        property_tabs_ = tabs;
+        table_page_ = new QWidget(tabs);
+        auto *table_layout = new QVBoxLayout(table_page_);
+        auto *table_actions = new QGridLayout;
+        const QVector<QPair<QString, QString>> table_commands{
+            {QStringLiteral("Строка ↑"), QStringLiteral("Строка выше")},
+            {QStringLiteral("+ Строка"), QStringLiteral("+ Строка")},
+            {QStringLiteral("− Строка"), QStringLiteral("− Строка")},
+            {QStringLiteral("Столбец ←"), QStringLiteral("Столбец слева")},
+            {QStringLiteral("+ Столбец"), QStringLiteral("+ Столбец")},
+            {QStringLiteral("− Столбец"), QStringLiteral("− Столбец")},
+            {QStringLiteral("Разделить"), QStringLiteral("Разделить")},
+            {QStringLiteral("Объединить →"), QStringLiteral("Вправо")},
+            {QStringLiteral("Объединить ↓"), QStringLiteral("Вниз")},
+            {QStringLiteral("Шапка"), QStringLiteral("Шапка")},
+            {QStringLiteral("Слева"), QStringLiteral("Слева")},
+            {QStringLiteral("По центру"), QStringLiteral("По центру")},
+            {QStringLiteral("Справа"), QStringLiteral("Справа")}};
+        for (int i = 0; i < table_commands.size(); ++i) {
+            const auto &label = table_commands[i].first;
+            const auto &command = table_commands[i].second;
+            auto *button = new QPushButton(label, table_page_);
+            table_actions->addWidget(button, i / 4, i % 4);
+            connect(button, &QPushButton::clicked, this, [this, command] { tableAction(command); });
+        }
+        table_layout->addLayout(table_actions);
+        table_editor_ = new QTableWidget(table_page_);
+        table_editor_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed | QAbstractItemView::AnyKeyPressed);
+        table_editor_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+        table_layout->addWidget(table_editor_);
+        tabs->addTab(table_page_, QStringLiteral("Таблица"));
+        connect(table_editor_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) { tableCellChanged(item); });
         dock->setWidget(tabs);
         addDockWidget(Qt::RightDockWidgetArea, dock);
         statusBar()->showMessage(QStringLiteral("Готово"));
@@ -162,6 +204,13 @@ public:
             block_info_->setText(QStringLiteral("Тип: %1\nУровень: %2\nСимволов: %3\n\n%4")
                 .arg(info.value("kind").toString(QStringLiteral("Текст")))
                 .arg(info.value("depth").toInt()).arg(cursor.block().text().size()).arg(cursor.block().text().left(300)));
+            if (info.value("kind").toString() == QStringLiteral("Таблица")) {
+                table_block_ = cursor.blockNumber();
+                refreshTableEditor();
+            } else {
+                table_block_ = -1;
+                if (property_tabs_->currentWidget() == table_page_) property_tabs_->setCurrentWidget(block_info_);
+            }
         });
     }
 
@@ -565,6 +614,88 @@ private:
         }
     }
 
+    void updateTablePlaceholder(const QString &label) {
+        if (table_block_ < 0) return;
+        QTextBlock block = editor_->document()->findBlockByLineNumber(table_block_);
+        if (!block.isValid() || block.text() == label) return;
+        QTextCursor cursor(block);
+        cursor.setPosition(block.position());
+        cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        cursor.insertText(label);
+        dirty_ = true;
+    }
+
+    QJsonObject tableInfo() {
+        if (table_block_ < 0) return {};
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_table_data(source.constData(), static_cast<size_t>(table_block_));
+        if (!raw) return {};
+        const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        return info;
+    }
+
+    void refreshTableEditor() {
+        if (table_block_ < 0) return;
+        property_tabs_->setCurrentWidget(table_page_);
+        const auto info = tableInfo();
+        if (info.isEmpty()) return;
+        updateTablePlaceholder(info.value("label").toString());
+        const QSignalBlocker blocker(table_editor_);
+        table_editor_->clearSpans();
+        table_editor_->clearContents();
+        table_editor_->setRowCount(info.value("rows").toInt());
+        table_editor_->setColumnCount(info.value("columns").toInt());
+        for (const auto &value : info.value("cells").toArray()) {
+            const auto cell = value.toObject();
+            const int row = cell.value("row").toInt();
+            const int column = cell.value("column").toInt();
+            auto *item = new QTableWidgetItem(cell.value("text").toString());
+            item->setData(Qt::UserRole, cell.value("row").toInt());
+            item->setData(Qt::UserRole + 1, cell.value("cell").toInt());
+            if (cell.value("heading").toBool()) item->setFont(QFont(item->font().family(), item->font().pointSize(), QFont::Bold));
+            table_editor_->setItem(row, column, item);
+            const int row_span = cell.value("rowspan").toInt();
+            const int col_span = cell.value("colspan").toInt();
+            if (row_span > 1 || col_span > 1) table_editor_->setSpan(row, column, row_span, col_span);
+        }
+        table_editor_->resizeColumnsToContents();
+    }
+
+    void tableCellChanged(QTableWidgetItem *item) {
+        if (table_block_ < 0 || !item) return;
+        const int row = item->data(Qt::UserRole).toInt();
+        const int cell = item->data(Qt::UserRole + 1).toInt();
+        const QByteArray source = xml_.toUtf8();
+        const QByteArray text = item->text().toUtf8();
+        char *updated = fb2_rust_table_set_cell(source.constData(), static_cast<size_t>(table_block_),
+            static_cast<size_t>(row), static_cast<size_t>(cell), text.constData());
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Не удалось изменить ячейку"), 3000); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        const auto info = tableInfo();
+        updateTablePlaceholder(info.value("label").toString());
+    }
+
+    void tableAction(const QString &command) {
+        if (table_block_ < 0) return;
+        auto *item = table_editor_->currentItem();
+        if (!item) { statusBar()->showMessage(QStringLiteral("Выберите ячейку таблицы"), 3000); return; }
+        const int row = item->data(Qt::UserRole).toInt();
+        const int cell = item->data(Qt::UserRole + 1).toInt();
+        const QByteArray source = xml_.toUtf8();
+        const QByteArray action = command.toUtf8();
+        char *updated = fb2_rust_table_action(source.constData(), static_cast<size_t>(table_block_),
+            static_cast<size_t>(row), static_cast<size_t>(cell), action.constData());
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Операция недоступна для выбранной ячейки"), 3500); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        refreshBlockInfo();
+        refreshTableEditor();
+    }
+
     QTreeWidget *tree_ = nullptr;
     QTextEdit *editor_ = nullptr;
     QString path_;
@@ -575,6 +706,10 @@ private:
     QJsonArray block_info_data_;
     QPlainTextEdit *annotation_editor_ = nullptr;
     QPlainTextEdit *history_editor_ = nullptr;
+    QTabWidget *property_tabs_ = nullptr;
+    QWidget *table_page_ = nullptr;
+    QTableWidget *table_editor_ = nullptr;
+    int table_block_ = -1;
     QString original_annotation_;
     QString original_history_;
     bool loading_fields_ = false;

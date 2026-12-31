@@ -606,6 +606,71 @@ pub unsafe extern "C" fn fb2_rust_set_image(xml: *const std::ffi::c_char, block_
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_table_data(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let table = block.table.as_ref()?;
+        let positions = table.positions();
+        let mut columns = 0usize;
+        let mut cells = Vec::new();
+        for (row_index, row) in table.rows.iter().enumerate() {
+            for (cell_index, cell) in row.cells.iter().enumerate() {
+                let column = positions[row_index][cell_index];
+                let colspan = cell.span("colspan");
+                columns = columns.max(column + colspan);
+                cells.push(serde_json::json!({"row":row_index,"cell":cell_index,"column":column,"rowspan":cell.span("rowspan"),"colspan":colspan,"heading":cell.close.ends_with("th>"),"text":cell.text}));
+            }
+        }
+        CString::new(serde_json::json!({"rows":table.rows.len(),"columns":columns,"cells":cells,"label":placeholder_line(block)?}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_table_set_cell(xml: *const std::ffi::c_char, block_index: usize, row: usize, cell: usize, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let value = CStr::from_ptr(text).to_str().ok()?;
+        let mut blocks = parse(&source).ok()?;
+        let table = blocks.get_mut(block_index)?.table.as_mut()?;
+        let target = table.rows.get_mut(row)?.cells.get_mut(cell)?;
+        if target.text != value {
+            target.text = value.to_owned();
+            target.marks.clear();
+            target.pending.clear();
+            target.changed = true;
+            table.changed = true;
+        }
+        sync(&mut source, &mut blocks);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_table_action(xml: *const std::ffi::c_char, block_index: usize, row: usize, cell: usize, action: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || action.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let action = CStr::from_ptr(action).to_str().ok()?;
+        let mut blocks = parse(&source).ok()?;
+        let table = blocks.get_mut(block_index)?.table.as_mut()?;
+        table.action(row, cell, action).ok()?;
+        table.changed = true;
+        sync(&mut source, &mut blocks);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
