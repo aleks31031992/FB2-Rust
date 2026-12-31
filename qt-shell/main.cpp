@@ -75,6 +75,8 @@ extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
 extern "C" char *fb2_rust_image_list(const char *xml);
+extern "C" char *fb2_rust_attachment_list(const char *xml);
+extern "C" char *fb2_rust_attachment_edit(const char *xml, size_t index, const char *new_id);
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
 extern "C" char *fb2_rust_embed_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
@@ -274,6 +276,7 @@ public:
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
         add(service_menu, QStringLiteral("Встроить изображение из файла…"), QKeySequence(), &MainWindow::embedImageFile);
+        add(service_menu, QStringLiteral("Вложения и ссылки…"), QKeySequence(), &MainWindow::manageAttachments);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
@@ -1233,6 +1236,73 @@ private:
         dirty_ = true;
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Вложение назначено · сохраните книгу"), 3500);
+    }
+    void manageAttachments() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_attachment_list(source.constData());
+        if (!raw) { QMessageBox::warning(this, QStringLiteral("Вложения и ссылки"), QStringLiteral("Не удалось прочитать список вложений.")); return; }
+        const auto files = QJsonDocument::fromJson(QByteArray(raw)).array();
+        fb2_rust_string_free(raw);
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Вложения и ссылки"));
+        dialog.resize(760, 440);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *table = new QTableWidget(&dialog);
+        table->setColumnCount(4);
+        table->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Тип"), QStringLiteral("Ссылки"), QStringLiteral("Состояние")});
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setRowCount(files.size());
+        for (int i = 0; i < files.size(); ++i) {
+            const auto file = files.at(i).toObject();
+            table->setItem(i, 0, new QTableWidgetItem(file.value("id").toString()));
+            table->setItem(i, 1, new QTableWidgetItem(file.value("content_type").toString()));
+            table->setItem(i, 2, new QTableWidgetItem(QString::number(file.value("references").toInt())));
+            table->setItem(i, 3, new QTableWidgetItem(file.value("locked").toBool() ? QStringLiteral("Проверить ID / ссылки") : QStringLiteral("Готово")));
+        }
+        layout->addWidget(table);
+        auto *buttons = new QHBoxLayout;
+        auto *rename = new QPushButton(QStringLiteral("Переименовать ID…"), &dialog);
+        auto *remove = new QPushButton(QStringLiteral("Удалить неиспользуемое…"), &dialog);
+        auto *close = new QPushButton(QStringLiteral("Закрыть"), &dialog);
+        buttons->addWidget(rename); buttons->addWidget(remove); buttons->addStretch(); buttons->addWidget(close);
+        layout->addLayout(buttons);
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+        auto edit_attachment = [this, &dialog, table, files](bool deleting) {
+            const int row = table->currentRow();
+            if (row < 0 || row >= files.size()) { QMessageBox::information(&dialog, QStringLiteral("Вложения"), QStringLiteral("Выберите вложение.")); return; }
+            const auto file = files.at(row).toObject();
+            if (file.value("locked").toBool()) { QMessageBox::warning(&dialog, QStringLiteral("Вложения"), QStringLiteral("Вложение защищено: проверьте повторные ID, таблицу стилей и нестандартные ссылки.")); return; }
+            if (deleting && file.value("references").toInt() != 0) { QMessageBox::warning(&dialog, QStringLiteral("Вложения"), QStringLiteral("Сначала удалите ссылки на это вложение.")); return; }
+            QString id;
+            if (deleting) {
+                if (QMessageBox::question(&dialog, QStringLiteral("Удаление вложения"), QStringLiteral("Удалить вложение «%1» из книги?").arg(file.value("id").toString())) != QMessageBox::Yes) return;
+            } else {
+                bool ok = false;
+                id = QInputDialog::getText(&dialog, QStringLiteral("Переименовать вложение"), QStringLiteral("Новый ID (ссылки обновятся):"), QLineEdit::Normal, file.value("id").toString(), &ok);
+                if (!ok || id == file.value("id").toString()) return;
+                if (id.isEmpty()) { QMessageBox::warning(&dialog, QStringLiteral("Вложения"), QStringLiteral("ID не может быть пустым.")); return; }
+            }
+            const QByteArray xml_bytes = xml_.toUtf8();
+            const QByteArray id_bytes = id.toUtf8();
+            char *updated = fb2_rust_attachment_edit(xml_bytes.constData(), static_cast<size_t>(row), id_bytes.constData());
+            if (!updated) { QMessageBox::warning(&dialog, QStringLiteral("Вложения"), QStringLiteral("Операция невозможна: проверьте ID и ссылки на вложение.")); return; }
+            xml_ = QString::fromUtf8(updated);
+            fb2_rust_string_free(updated);
+            dirty_ = true;
+            rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+            dialog.accept();
+            statusBar()->showMessage(deleting ? QStringLiteral("Вложение удалено · сохраните книгу") : QStringLiteral("ID и внутренние ссылки обновлены · сохраните книгу"), 4500);
+        };
+        connect(rename, &QPushButton::clicked, &dialog, [edit_attachment] { edit_attachment(false); });
+        connect(remove, &QPushButton::clicked, &dialog, [edit_attachment] { edit_attachment(true); });
+        dialog.exec();
     }
     void rebuildTree() {
         tree_->clear();

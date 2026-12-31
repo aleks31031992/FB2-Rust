@@ -587,6 +587,94 @@ pub unsafe extern "C" fn fb2_rust_image_list(xml: *const std::ffi::c_char) -> *m
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_attachment_list(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        let mut ids = HashMap::<&str, usize>::new();
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = node.attribute("id") { *ids.entry(id).or_default() += 1; }
+        }
+        let styles = root.children().filter(|n| n.has_tag_name("stylesheet"))
+            .filter_map(|n| n.text()).collect::<Vec<_>>();
+        let files = root.children().filter(|n| n.has_tag_name("binary")).map(|binary| {
+            let id = binary.attribute("id").unwrap_or("");
+            let mut refs = 0usize;
+            let mut locked = id.is_empty() || ids.get(id) != Some(&1) || styles.iter().any(|css| css.contains(id));
+            for node in doc.descendants().filter(|n| n.is_element()) {
+                for attr in node.attributes().filter(|a| a.name() == "href") {
+                    let raw = attr.value();
+                    let value = raw.trim();
+                    if value.strip_prefix('#') == Some(id) {
+                        refs += 1;
+                        if raw != value || attr.namespace() != Some("http://www.w3.org/1999/xlink") { locked = true; }
+                    }
+                }
+            }
+            serde_json::json!({"id":id,"content_type":binary.attribute("content-type").unwrap_or("не указан"),"references":refs,"locked":locked})
+        }).collect::<Vec<_>>();
+        CString::new(serde_json::to_string(&files).ok()?).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_attachment_edit(xml: *const std::ffi::c_char, index: usize, new_id: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || new_id.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let new_id = CStr::from_ptr(new_id).to_str().ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        let binaries = root.children().filter(|n| n.has_tag_name("binary")).collect::<Vec<_>>();
+        let binary = *binaries.get(index)?;
+        let id_attr = binary.attribute_node("id")?;
+        let old_id = id_attr.value();
+        let mut ids = std::collections::HashMap::<&str, usize>::new();
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = node.attribute("id") { *ids.entry(id).or_default() += 1; }
+        }
+        if ids.get(old_id) != Some(&1) { return None; }
+        let styles = root.children().filter(|n| n.has_tag_name("stylesheet"))
+            .filter_map(|n| n.text()).collect::<Vec<_>>();
+        if styles.iter().any(|css| css.contains(old_id)) { return None; }
+        let mut refs = Vec::new();
+        for node in doc.descendants().filter(|n| n.is_element()) {
+            for attr in node.attributes().filter(|a| a.name() == "href") {
+                let raw = attr.value();
+                if raw.trim().strip_prefix('#') == Some(old_id) {
+                    if raw.trim() != raw || attr.namespace() != Some("http://www.w3.org/1999/xlink") { return None; }
+                    refs.push(attr.range_value());
+                }
+            }
+        }
+        let mut output = source.to_owned();
+        if new_id.is_empty() {
+            if !refs.is_empty() { return None; }
+            output.replace_range(binary.range(), "");
+        } else {
+            if !regex::Regex::new(r"^[\p{L}_][\p{L}\p{M}\d_.-]*$").ok()?.is_match(new_id)
+                || (new_id != old_id && ids.contains_key(new_id)) { return None; }
+            let mut changes = refs;
+            changes.push(id_attr.range_value());
+            changes.sort_by_key(|r| r.start);
+            for range in changes.into_iter().rev() {
+                let value = if range == id_attr.range_value() { new_id.to_owned() } else { format!("#{new_id}") };
+                output.replace_range(range, &value);
+            }
+        }
+        roxmltree::Document::parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_set_image(xml: *const std::ffi::c_char, block_index: usize, id: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || id.is_null() { return std::ptr::null_mut(); }
