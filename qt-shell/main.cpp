@@ -13,6 +13,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QColor>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -39,7 +40,7 @@ extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_metadata(const char *xml);
-extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language);
+extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -118,6 +119,12 @@ public:
         book_info->setWordWrap(true);
         book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
         tabs->addTab(book_info, QStringLiteral("Книга"));
+        annotation_editor_ = new QPlainTextEdit(tabs);
+        history_editor_ = new QPlainTextEdit(tabs);
+        tabs->addTab(annotation_editor_, QStringLiteral("Аннотация"));
+        tabs->addTab(history_editor_, QStringLiteral("История"));
+        connect(annotation_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
+        connect(history_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         dock->setWidget(tabs);
         addDockWidget(Qt::RightDockWidgetArea, dock);
         statusBar()->showMessage(QStringLiteral("Готово"));
@@ -225,6 +232,7 @@ private:
         rebuildTree();
         refreshBlockInfo();
         updateBookInfo();
+        refreshDescriptionFields();
         path_ = path;
         dirty_ = false;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
@@ -237,8 +245,17 @@ private:
     }
     void write(const QString &path) {
         const QByteArray xml_bytes = xml_.toUtf8();
+        const QString annotation_text = annotation_editor_->toPlainText();
+        const QString history_text = history_editor_->toPlainText();
+        const QByteArray annotation_bytes = annotation_text.toUtf8();
+        const QByteArray history_bytes = history_text.toUtf8();
+        const char *annotation_arg = annotation_text == original_annotation_ ? nullptr : annotation_bytes.constData();
+        const char *history_arg = history_text == original_history_ ? nullptr : history_bytes.constData();
+        char *with_metadata = fb2_rust_set_metadata(xml_bytes.constData(), nullptr, nullptr, annotation_arg, history_arg);
+        if (!with_metadata) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Не удалось обновить аннотацию или историю.")); return; }
         const QByteArray text_bytes = editor_->toPlainText().toUtf8();
-        char *updated = fb2_rust_update(xml_bytes.constData(), text_bytes.constData());
+        char *updated = fb2_rust_update(with_metadata, text_bytes.constData());
+        fb2_rust_string_free(with_metadata);
         if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
         const QString updated_xml = QString::fromUtf8(updated);
         QSaveFile file(path);
@@ -246,7 +263,7 @@ private:
         file.write(updated);
         fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
-        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); }
+        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields(); }
     }
     void findText() {
         bool ok = false;
@@ -314,6 +331,19 @@ private:
         book_info_->setText(QStringLiteral("Заглавие: %1\n\nАвторы: %2\n\nЖанры: %3\n\nЯзык: %4")
             .arg(info.value("title").toString(), authors.join(QStringLiteral("; ")), genres.join(QStringLiteral(", ")), info.value("language").toString()));
     }
+    void refreshDescriptionFields() {
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_metadata(source.constData());
+        if (!raw) return;
+        const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        loading_fields_ = true;
+        original_annotation_ = info.value("annotation").toString();
+        original_history_ = info.value("history").toString();
+        annotation_editor_->setPlainText(original_annotation_);
+        history_editor_->setPlainText(original_history_);
+        loading_fields_ = false;
+    }
     void editBookInfo() {
         if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте FB2-файл"), 3000); return; }
         const QByteArray source = xml_.toUtf8();
@@ -336,7 +366,7 @@ private:
         if (dialog.exec() != QDialog::Accepted) return;
         const QByteArray title_utf8 = title->text().toUtf8();
         const QByteArray language_utf8 = language->text().toUtf8();
-        char *updated = fb2_rust_set_metadata(source.constData(), title_utf8.constData(), language_utf8.constData());
+        char *updated = fb2_rust_set_metadata(source.constData(), title_utf8.constData(), language_utf8.constData(), nullptr, nullptr);
         if (!updated) { QMessageBox::warning(this, QStringLiteral("Данные книги"), QStringLiteral("Не удалось обновить метаданные FB2.")); return; }
         xml_ = QString::fromUtf8(updated);
         fb2_rust_string_free(updated);
@@ -408,6 +438,11 @@ private:
     QLabel *block_info_ = nullptr;
     QLabel *book_info_ = nullptr;
     QJsonArray block_info_data_;
+    QPlainTextEdit *annotation_editor_ = nullptr;
+    QPlainTextEdit *history_editor_ = nullptr;
+    QString original_annotation_;
+    QString original_history_;
+    bool loading_fields_ = false;
     bool dirty_ = false;
 };
 

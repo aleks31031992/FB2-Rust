@@ -544,22 +544,34 @@ pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut
                 .collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
         let genres = doc.descendants().filter(|n| n.has_tag_name((NS, "genre")))
             .filter_map(|n| n.text()).collect::<Vec<_>>();
-        CString::new(serde_json::json!({"title":title,"language":language,"authors":authors,"genres":genres}).to_string()).ok().map(CString::into_raw)
+        let text_of = |tag: &str| {
+            let parent = if tag == "history" { "document-info" } else { "title-info" };
+            doc.descendants().find(|n| n.has_tag_name((NS, tag))
+                && n.parent_element().is_some_and(|p| p.has_tag_name((NS, parent))))
+            .map(|n| n.descendants().filter_map(|child| child.text()).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+        };
+        let annotation = text_of("annotation");
+        let history = text_of("history");
+        CString::new(serde_json::json!({"title":title,"language":language,"authors":authors,"genres":genres,"annotation":annotation,"history":history}).to_string()).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn fb2_rust_set_metadata(xml: *const std::ffi::c_char, title: *const std::ffi::c_char, language: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+pub unsafe extern "C" fn fb2_rust_set_metadata(xml: *const std::ffi::c_char, title: *const std::ffi::c_char, language: *const std::ffi::c_char, annotation: *const std::ffi::c_char, history: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
-    if xml.is_null() || title.is_null() || language.is_null() { return std::ptr::null_mut(); }
+    if xml.is_null() { return std::ptr::null_mut(); }
     let result = std::panic::catch_unwind(|| {
         let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
-        let title = CStr::from_ptr(title).to_str().ok()?;
-        let language = CStr::from_ptr(language).to_str().ok()?;
+        let title = if title.is_null() { None } else { Some(CStr::from_ptr(title).to_str().ok()?) };
+        let language = if language.is_null() { None } else { Some(CStr::from_ptr(language).to_str().ok()?) };
+        let annotation = if annotation.is_null() { None } else { Some(CStr::from_ptr(annotation).to_str().ok()?) };
+        let history = if history.is_null() { None } else { Some(CStr::from_ptr(history).to_str().ok()?) };
         let doc = roxmltree::Document::parse(&source).ok()?;
         let mut edits = Vec::new();
         for (tag, value) in [("book-title", title), ("lang", language)] {
+            let Some(value) = value else { continue; };
             let node = doc.descendants().find(|n| n.has_tag_name((NS, tag)))?;
             let raw = &source[node.range()];
             let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -569,6 +581,29 @@ pub unsafe extern "C" fn fb2_rust_set_metadata(xml: *const std::ffi::c_char, tit
                 let content_start = node.range().start + raw.find('>')? + 1;
                 let content_end = node.range().start + raw.rfind("</")?;
                 edits.push((content_start..content_end, escaped));
+            }
+        }
+        for (tag, value) in [("annotation", annotation), ("history", history)] {
+            let Some(value) = value else { continue; };
+            let parent = if tag == "history" { "document-info" } else { "title-info" };
+            let content = value.lines().filter(|line| !line.is_empty()).map(|line| {
+                format!("<p>{}</p>", line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
+            }).collect::<String>();
+            if let Some(node) = doc.descendants().find(|n| n.has_tag_name((NS, tag))
+                && n.parent_element().is_some_and(|p| p.has_tag_name((NS, parent)))) {
+                let raw = &source[node.range()];
+                if raw.trim_end().ends_with("/>") {
+                    edits.push((node.range(), format!("<{tag}>{content}</{tag}>")));
+                } else {
+                    let start = node.range().start + raw.find('>')? + 1;
+                    let end = node.range().start + raw.rfind("</")?;
+                    edits.push((start..end, content));
+                }
+            } else if !content.is_empty() {
+                let node = doc.descendants().find(|n| n.has_tag_name((NS, parent)))?;
+                let raw = &source[node.range()];
+                let end = node.range().start + raw.rfind("</")?;
+                edits.push((end..end, format!("<{tag}>{content}</{tag}>")));
             }
         }
         for (range, value) in edits.into_iter().rev() { source.replace_range(range, &value); }
