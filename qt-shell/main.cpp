@@ -485,6 +485,8 @@ private:
                 character_format.setForeground(QColor(QStringLiteral("#76519a")));
             } else if (kind == QStringLiteral("Таблица")) {
                 character_format.setForeground(QColor(QStringLiteral("#875f31")));
+            } else if (kind == QStringLiteral("Рисунок")) {
+                character_format.setForeground(QColor(QStringLiteral("#476c86")));
             }
             block_cursor.select(QTextCursor::BlockUnderCursor);
             block_cursor.mergeCharFormat(character_format);

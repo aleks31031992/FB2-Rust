@@ -39,7 +39,22 @@ jobs:
 
       - name: Build
         shell: pwsh
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc 2>&1 | Tee-Object rust-build.log
+          if ($LASTEXITCODE -ne 0) {
+            $diagnostics = Select-String -Path rust-build.log -Pattern 'error(\[[^\]]+\])?:|error:|failed to compile'
+            if ($diagnostics) { $diagnostics | ForEach-Object { Write-Host "::error::$($_.Line)" } }
+            else { Get-Content rust-build.log -Tail 40 | ForEach-Object { Write-Host "::error::$_" } }
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload Rust build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-build-log
+          path: rust-build.log
+          if-no-files-found: ignore
 
       - name: Build Qt 6 prototype
         shell: pwsh

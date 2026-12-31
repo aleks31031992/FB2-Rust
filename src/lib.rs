@@ -421,10 +421,16 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
     Ok(list)
 }
 
-fn table_line(block: &Block) -> Option<String> {
-    let table = block.table.as_ref()?;
-    let columns = table.rows.iter().map(|row| row.cells.iter().map(|cell| cell.span("colspan")).sum::<usize>()).max().unwrap_or(0);
-    Some(format!("⟦ Таблица: {} строк × {} столбцов ⟧", table.rows.len(), columns))
+fn placeholder_line(block: &Block) -> Option<String> {
+    if let Some(table) = block.table.as_ref() {
+        let columns = table.rows.iter().map(|row| row.cells.iter().map(|cell| cell.span("colspan")).sum::<usize>()).max().unwrap_or(0);
+        return Some(format!("⟦ Таблица: {} строк × {} столбцов ⟧", table.rows.len(), columns));
+    }
+    if block.kind == "Рисунок" {
+        let reference = block.images.first().filter(|value| !value.is_empty()).map_or(String::new(), |value| format!(" · {value}"));
+        return Some(format!("⟦ Рисунок{reference} ⟧"));
+    }
+    None
 }
 
 impl Block {
@@ -492,7 +498,7 @@ pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut s
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
-        let text = blocks.iter().map(|b| table_line(b).unwrap_or_else(|| b.rich.text.replace(['\n', '\r'], " "))).collect::<Vec<_>>().join("\n");
+        let text = blocks.iter().map(|b| placeholder_line(b).unwrap_or_else(|| b.rich.text.replace(['\n', '\r'], " "))).collect::<Vec<_>>().join("\n");
         CString::new(text).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
@@ -699,7 +705,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             // section headings, tables, and other structural elements.
             if lines.len().checked_add(blocks.len())? > 2_000_000
                 || lines.len().checked_mul(blocks.len())? > 2_000_000 { return None; }
-            let old = blocks.iter().map(|b| table_line(b).unwrap_or_else(|| b.rich.text.clone())).collect::<Vec<_>>();
+            let old = blocks.iter().map(|b| placeholder_line(b).unwrap_or_else(|| b.rich.text.clone())).collect::<Vec<_>>();
             let n = old.len();
             let m = lines.len();
             let width = m + 1;
@@ -760,8 +766,8 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
         }
         for (block, line) in blocks.iter_mut().zip(lines) {
             let value = line.trim_end_matches('\r');
-            if block.table.is_some() {
-                if table_line(block).as_deref() != Some(value) { return None; }
+            if let Some(placeholder) = placeholder_line(block) {
+                if placeholder != value { return None; }
                 continue;
             }
             if block.rich.text != value {
