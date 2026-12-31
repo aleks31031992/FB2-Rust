@@ -190,14 +190,14 @@ private:
         const QByteArray xml_bytes = xml_.toUtf8();
         const QByteArray text_bytes = editor_->toPlainText().toUtf8();
         char *updated = fb2_rust_update(xml_bytes.constData(), text_bytes.constData());
-        if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Число или порядок блоков изменились. Сохранение отменено.")); return; }
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
         const QString updated_xml = QString::fromUtf8(updated);
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly)) { fb2_rust_string_free(updated); QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
         file.write(updated);
         fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
-        else { xml_ = updated_xml; dirty_ = false; }
+        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); updateBookInfo(); }
     }
     void findText() {
         bool ok = false;

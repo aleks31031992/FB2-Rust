@@ -589,7 +589,71 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
         let edited = CStr::from_ptr(text).to_str().ok()?;
         let mut blocks = parse(&source).ok()?;
         let lines = edited.split('\n').collect::<Vec<_>>();
-        if lines.len() != blocks.len() { return None; }
+        if lines.len() != blocks.len() {
+            // Align old FB2 blocks with edited lines. This lets Enter and
+            // Backspace create/remove ordinary paragraphs while protecting
+            // section headings, tables, and other structural elements.
+            if lines.len().checked_add(blocks.len())? > 2_000_000
+                || lines.len().checked_mul(blocks.len())? > 2_000_000 { return None; }
+            let old = blocks.iter().map(|b| b.rich.text.as_str()).collect::<Vec<_>>();
+            let n = old.len();
+            let m = lines.len();
+            let width = m + 1;
+            let mut cost = vec![0u32; (n + 1) * (m + 1)];
+            for i in 0..=n { cost[i * width] = i as u32; }
+            for j in 0..=m { cost[j] = j as u32; }
+            for i in 1..=n {
+                for j in 1..=m {
+                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1] == lines[j - 1] { 0 } else { 1 };
+                    let del = cost[(i - 1) * width + j] + 1;
+                    let ins = cost[i * width + j - 1] + 1;
+                    cost[i * width + j] = sub.min(del).min(ins);
+                }
+            }
+            let mut new_to_old = vec![None; m];
+            let mut old_used = vec![false; n];
+            let (mut i, mut j) = (n, m);
+            while i > 0 || j > 0 {
+                if i > 0 && j > 0 {
+                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1] == lines[j - 1] { 0 } else { 1 };
+                    if cost[i * width + j] == sub {
+                        new_to_old[j - 1] = Some(i - 1);
+                        old_used[i - 1] = true;
+                        i -= 1; j -= 1; continue;
+                    }
+                }
+                if i > 0 && cost[i * width + j] == cost[(i - 1) * width + j] + 1 {
+                    i -= 1;
+                } else if j > 0 {
+                    j -= 1;
+                } else { return None; }
+            }
+            let can_edit_structure = |b: &Block| {
+                !b.heading && b.table.is_none() && matches!(b.parent.as_str(), "section" | "cite" | "epigraph")
+                    && (b.rich.close.ends_with("</p>") || b.kind == "Интервал")
+            };
+            let mut edits: Vec<(std::ops::Range<usize>, String, usize)> = Vec::new();
+            for (old_index, block) in blocks.iter().enumerate() {
+                if !old_used[old_index] {
+                    if !can_edit_structure(block) { return None; }
+                    edits.push((block.range.clone(), String::new(), 0));
+                }
+            }
+            for new_index in 0..m {
+                if new_to_old[new_index].is_some() { continue; }
+                let before = new_to_old[..new_index].iter().rev().flatten().copied().find(|&k| can_edit_structure(&blocks[k]));
+                let after = new_to_old[new_index + 1..].iter().flatten().copied().find(|&k| can_edit_structure(&blocks[k]));
+                let template = before.or(after)?;
+                let at = if let Some(k) = before { blocks[k].range.end } else { blocks[template].range.start };
+                let value = lines[new_index].trim_end_matches('\r')
+                    .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                edits.push((at..at, format!("<p>{value}</p>"), new_index + 1));
+            }
+            edits.sort_by(|a, b| b.0.start.cmp(&a.0.start).then_with(|| b.2.cmp(&a.2)));
+            for (range, value, _) in edits { source.replace_range(range, &value); }
+            blocks = parse(&source).ok()?;
+            if blocks.len() != m { return None; }
+        }
         for (block, line) in blocks.iter_mut().zip(lines) {
             let value = line.trim_end_matches('\r');
             if block.rich.text != value {
