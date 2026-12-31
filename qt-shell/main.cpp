@@ -96,6 +96,7 @@ extern "C" char *fb2_rust_insert_epigraph(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_annotation(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_block(const char *xml, size_t index, const char *kind);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
+extern "C" char *fb2_rust_merge_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -221,6 +222,7 @@ public:
         add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
         add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
+        add(edit_menu, QStringLiteral("Склеить со следующим блоком"), QKeySequence(Qt::ALT | Qt::Key_Delete), &MainWindow::mergeContainer);
         QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
         QAction *source_action = view_menu->addAction(QStringLiteral("Исходный XML / редактор"));
         source_action->setShortcut(QKeySequence(Qt::Key_F6));
@@ -572,6 +574,32 @@ private:
         selectTreeBlock(block.blockNumber());
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Создана новая секция · сохраните книгу"), 3500);
+    }
+
+    void mergeContainer() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Склейка доступна в режиме книги"), 3000); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Склейка"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *merged = fb2_rust_merge_container(synced, static_cast<size_t>(index));
+        fb2_rust_string_free(synced);
+        if (!merged) { statusBar()->showMessage(QStringLiteral("Следом нужен такой же блок без конфликтующей разметки или ID"), 4500); return; }
+        xml_ = QString::fromUtf8(merged);
+        fb2_rust_string_free(merged);
+        const QByteArray updated = xml_.toUtf8();
+        char *rendered = fb2_rust_render(updated.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Склейка"), QStringLiteral("Результат не удалось отобразить.")); return; }
+        loading_source_ = true;
+        editor_->setPlainText(QString::fromUtf8(rendered));
+        loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, index, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(block));
+        dirty_ = true;
+        rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Соседние блоки склеены · сохраните книгу"), 4000);
     }
 
     void makeEpigraph() {

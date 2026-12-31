@@ -1225,6 +1225,66 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_merge_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let container = node.ancestors().find(|n| matches!(n.tag_name().name(), "section" | "cite" | "stanza"))?;
+        let tag = container.tag_name().name();
+        let next = container.next_sibling_element().filter(|n| n.has_tag_name(tag))?;
+        let nested = |n: roxmltree::Node| n.children().any(|c| c.has_tag_name((NS, "section")));
+        let gap = &source[container.range().end..next.range().start];
+        if !gap.trim().is_empty() { return None; }
+        let first = container.first_child()?.range().start..container.last_child()?.range().end;
+        let second = next.first_child()?.range().start..next.last_child()?.range().end;
+        let mut output = source.to_owned();
+        if tag == "section" && nested(container) && !nested(next) {
+            let close = source[first.end..container.range().end].to_owned();
+            let leaf = source[next.range()].to_owned();
+            output.replace_range(first.end..next.range().end, &format!("{gap}{leaf}{close}"));
+        } else {
+            if next.attributes().len() != 0 || nested(container) != nested(next)
+                || next.children().any(|v| matches!(v.tag_name().name(), "annotation" | "epigraph")
+                    || v.has_tag_name((NS, "title")) && (tag != "section" || nested(container)))
+                || next.first_element_child().is_some_and(|v| v.has_tag_name((NS, "image")))
+                || tag == "stanza" && next.children().any(|n| n.has_tag_name((NS, "subtitle"))) { return None; }
+            let mut edits = vec![(first.end..second.start, "\n".to_owned())];
+            if tag == "cite" {
+                for author in container.children().filter(|n| n.has_tag_name((NS, "text-author"))) {
+                    let mut rich = Rich::read(author, source);
+                    rich.rename("p");
+                    edits.push((author.range(), rich.xml()));
+                }
+            }
+            if let Some(title) = next.children().find(|n| n.has_tag_name((NS, "title"))) {
+                if title.attributes().len() != 0 || title.children().any(|p| p.is_element()
+                    && !matches!(p.tag_name().name(), "p" | "empty-line")) { return None; }
+                let mut value = String::new();
+                for item in title.children() {
+                    if item.has_tag_name((NS, "p")) {
+                        let mut rich = Rich::read(item, source);
+                        rich.rename("subtitle");
+                        value.push_str(&rich.xml());
+                    } else { value.push_str(&source[item.range()]); }
+                }
+                edits.push((title.range(), value));
+            }
+            drop(doc);
+            edits.sort_by_key(|(range, _)| range.start);
+            for (range, value) in edits.into_iter().rev() { output.replace_range(range, &value); }
+        }
+        roxmltree::Document::parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, block_index: usize, inward: bool) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
