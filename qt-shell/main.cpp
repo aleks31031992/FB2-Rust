@@ -55,6 +55,7 @@
 #include <QFontDatabase>
 
 extern "C" char *fb2_rust_render(const char *xml);
+extern "C" char *fb2_rust_validate(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
@@ -192,6 +193,7 @@ public:
         QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
+        add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
@@ -591,6 +593,32 @@ private:
         fb2_rust_string_free(updated);
         dirty_ = true;
         updateBookInfo();
+    }
+    void validateBook() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте FB2-файл"), 3000); return; }
+        QString source = source_mode_ ? xml_editor_->toPlainText() : xml_;
+        if (!source_mode_) {
+            const QByteArray old_xml = source.toUtf8();
+            const QByteArray text = editor_->toPlainText().toUtf8();
+            char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+            if (!synced) { QMessageBox::warning(this, QStringLiteral("Проверка FB2"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в редакторе.")); return; }
+            source = QString::fromUtf8(synced);
+            fb2_rust_string_free(synced);
+        }
+        const QByteArray bytes = source.toUtf8();
+        char *raw = fb2_rust_validate(bytes.constData());
+        if (!raw) { QMessageBox::warning(this, QStringLiteral("Проверка FB2"), QStringLiteral("Не удалось запустить проверку.")); return; }
+        const auto result = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        const QString details = result.value("message").toString();
+        if (result.value("valid").toBool()) {
+            QMessageBox::information(this, QStringLiteral("Проверка FB2"), details.isEmpty()
+                ? QStringLiteral("Ошибок не найдено. Структура соответствует схеме FB2.")
+                : QStringLiteral("Структура соответствует схеме FB2.\n\nПредупреждения:\n%1").arg(details));
+        } else {
+            QMessageBox::warning(this, QStringLiteral("Проверка FB2"), details.isEmpty()
+                ? QStringLiteral("Документ не прошёл проверку схемы FB2.") : details);
+        }
     }
     void chooseImageAttachment() {
         const int block = editor_->textCursor().blockNumber();

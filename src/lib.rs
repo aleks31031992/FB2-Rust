@@ -509,6 +509,21 @@ pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut s
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_validate(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let (valid, message) = match check::validate(source) {
+            Ok(message) => (true, message),
+            Err(message) => (false, message),
+        };
+        CString::new(serde_json::json!({"valid": valid, "message": message}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_outline(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
