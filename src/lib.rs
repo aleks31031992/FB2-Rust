@@ -668,7 +668,7 @@ pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, blo
         let blocks = parse(source).ok()?;
         let section_id = *blocks.get(block_index)?.sections.last()?;
         let doc = roxmltree::Document::parse(source).ok()?;
-        let section = doc.descendants().find(|n| n.has_tag_name((NS, "section")) && n.id().get() == section_id)?;
+        let section = doc.descendants().find(|n| n.has_tag_name((NS, "section")) && n.id().get() as usize == section_id)?;
         let range = section.range();
         let moving = source[range.clone()].to_owned();
         let (mut output, at) = if inward {
