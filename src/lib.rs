@@ -1110,6 +1110,33 @@ pub unsafe extern "C" fn fb2_rust_insert_annotation(xml: *const std::ffi::c_char
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, index: usize, kind: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || kind.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let kind = CStr::from_ptr(kind).to_str().ok()?;
+        if !matches!(kind, "p" | "empty-line") { return None; }
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|node| node.is_element() && node.range() == block.range)?;
+        let section = node.ancestors().find(|node| node.has_tag_name((NS, "section")))?;
+        let child = node.ancestors().find(|node| node.parent() == Some(section))?;
+        let at = child.range().end;
+        let prefix = section.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+            .map_or(String::new(), |prefix| format!("{prefix}:"));
+        drop(doc);
+        let element = if kind == "p" { format!("<{prefix}p></{prefix}p>") } else { format!("<{prefix}empty-line/>") };
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("\n{element}"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, block_index: usize, inward: bool) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
