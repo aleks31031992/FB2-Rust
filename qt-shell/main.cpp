@@ -1,4 +1,5 @@
 #include <QAction>
+#include <algorithm>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QFile>
@@ -13,6 +14,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QStringList>
 #include <QPlainTextEdit>
 #include <QColor>
 #include <QTextBlockFormat>
@@ -33,6 +35,7 @@
 #include <QSaveFile>
 #include <QSplitter>
 #include <QWidget>
+#include <QAbstractItemView>
 #include <QTextEdit>
 #include <QTextBlock>
 #include <QTreeWidget>
@@ -55,6 +58,7 @@ public:
         tree_ = new QTreeWidget;
         tree_->setHeaderLabel(QStringLiteral("Секции"));
         tree_->setMinimumWidth(240);
+        tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         editor_ = new QTextEdit;
         editor_->setAcceptRichText(false);
 
@@ -239,22 +243,33 @@ private:
             statusBar()->showMessage(QStringLiteral("Сохраните изменения перед перемещением секции"), 3500);
             return;
         }
-        auto *item = tree_->currentItem();
-        if (!item) { statusBar()->showMessage(QStringLiteral("Выберите секцию в дереве"), 3000); return; }
-        const int block = item->data(0, Qt::UserRole).toInt();
-        const QByteArray source = xml_.toUtf8();
-        char *updated = fb2_rust_move_section(source.constData(), static_cast<size_t>(block), inward);
-        if (!updated) {
-            statusBar()->showMessage(inward ? QStringLiteral("Секцию нельзя вложить в предыдущую") : QStringLiteral("Секция уже на верхнем доступном уровне"), 3500);
-            return;
+        auto selected = tree_->selectedItems();
+        if (selected.isEmpty() && tree_->currentItem()) selected << tree_->currentItem();
+        if (selected.isEmpty()) { statusBar()->showMessage(QStringLiteral("Выберите секции в дереве"), 3000); return; }
+        QVector<int> blocks;
+        QStringList titles;
+        for (auto *item : selected) { blocks << item->data(0, Qt::UserRole).toInt(); titles << item->text(0); }
+        std::sort(blocks.begin(), blocks.end());
+        if (!inward) std::reverse(blocks.begin(), blocks.end());
+        QString candidate = xml_;
+        for (const int block : blocks) {
+            const QByteArray source = candidate.toUtf8();
+            char *updated = fb2_rust_move_section(source.constData(), static_cast<size_t>(block), inward);
+            if (!updated) {
+                statusBar()->showMessage(inward ? QStringLiteral("Не все выбранные секции можно вложить") : QStringLiteral("Не все выбранные секции можно поднять"), 3500);
+                return;
+            }
+            candidate = QString::fromUtf8(updated);
+            fb2_rust_string_free(updated);
         }
-        xml_ = QString::fromUtf8(updated);
-        fb2_rust_string_free(updated);
+        xml_ = candidate;
         dirty_ = true;
         rebuildTree();
-        selectTreeBlock(block);
+        for (QTreeWidgetItemIterator it(tree_); *it; ++it) {
+            if (titles.contains((*it)->text(0))) (*it)->setSelected(true);
+        }
         refreshBlockInfo();
-        statusBar()->showMessage(QStringLiteral("Вложенность секции изменена · сохраните книгу"), 3500);
+        statusBar()->showMessage(QStringLiteral("Вложенность выбранных секций изменена · сохраните книгу"), 3500);
     }
 
     void open() {
