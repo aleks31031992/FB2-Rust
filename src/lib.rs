@@ -902,6 +902,29 @@ pub unsafe extern "C" fn fb2_rust_link_data(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_link_target(
+    xml: *const std::ffi::c_char,
+    index: usize,
+    start: usize,
+    end: usize,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let href = blocks.get(index)?.rich.href(start..end)?;
+        let id = href.strip_prefix('#')?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let position = doc.descendants().find(|node| node.attribute("id") == Some(id))?.range().start;
+        let target = blocks.iter().position(|block| block.range.contains(&position)
+            || block.range.start == position)?;
+        CString::new(target.to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

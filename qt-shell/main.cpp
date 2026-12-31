@@ -73,6 +73,7 @@ extern "C" char *fb2_rust_set_metadata_field(const char *xml, const char *group,
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_set_link(const char *xml, size_t index, size_t start, size_t end, const char *href, bool note);
 extern "C" char *fb2_rust_link_data(const char *xml, size_t index, size_t start, size_t end);
+extern "C" char *fb2_rust_link_target(const char *xml, size_t index, size_t start, size_t end);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -178,6 +179,7 @@ public:
         edit_menu->addSeparator();
         add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
+        add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
         QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
         QAction *source_action = view_menu->addAction(QStringLiteral("Исходный XML / редактор"));
         source_action->setShortcut(QKeySequence(Qt::Key_F6));
@@ -396,6 +398,33 @@ private:
 
     void editLink() { showLinkDialog(false); }
     void editFootnote() { showLinkDialog(true); }
+
+    void gotoLinkTarget() {
+        if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для перехода по ссылке"), 3500); return; }
+        QTextCursor cursor = editor_->textCursor();
+        if (!cursor.hasSelection()) cursor.select(QTextCursor::WordUnderCursor);
+        if (!cursor.hasSelection()) { statusBar()->showMessage(QStringLiteral("Поставьте курсор на текст ссылки"), 3000); return; }
+        if (cursor.blockNumber() != editor_->document()->findBlock(cursor.selectionEnd()).blockNumber()) {
+            statusBar()->showMessage(QStringLiteral("Ссылка должна находиться внутри одного абзаца"), 3500); return;
+        }
+        const QTextBlock block = cursor.block();
+        const QString block_text = block.text();
+        const int start_chars = cursor.selectionStart() - block.position();
+        const int end_chars = cursor.selectionEnd() - block.position();
+        const size_t start = static_cast<size_t>(block_text.left(start_chars).toUtf8().size());
+        const size_t end = static_cast<size_t>(block_text.left(end_chars).toUtf8().size());
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_link_target(source.constData(), static_cast<size_t>(block.blockNumber()), start, end);
+        if (!raw) { statusBar()->showMessage(QStringLiteral("Внутренняя цель ссылки не найдена"), 3500); return; }
+        bool ok = false;
+        const int target = QString::fromUtf8(raw).toInt(&ok);
+        fb2_rust_string_free(raw);
+        if (!ok) { statusBar()->showMessage(QStringLiteral("Не удалось определить целевой абзац"), 3000); return; }
+        const QTextBlock destination = editor_->document()->findBlockByLineNumber(target);
+        if (!destination.isValid()) { statusBar()->showMessage(QStringLiteral("Целевой абзац не отображается в редакторе"), 3500); return; }
+        editor_->setTextCursor(QTextCursor(destination));
+        statusBar()->showMessage(QStringLiteral("Переход по ссылке выполнен"), 2500);
+    }
 
     void showLinkDialog(bool is_note) {
         if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для работы со ссылками"), 3500); return; }
