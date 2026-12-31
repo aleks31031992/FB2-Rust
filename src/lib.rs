@@ -857,6 +857,51 @@ pub unsafe extern "C" fn fb2_rust_format(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_set_link(
+    xml: *const std::ffi::c_char,
+    index: usize,
+    start: usize,
+    end: usize,
+    href: *const std::ffi::c_char,
+    note: bool,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || href.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let href = CStr::from_ptr(href).to_str().ok()?;
+        let mut blocks = parse(&source).ok()?;
+        let block = blocks.get_mut(index)?;
+        if block.table.is_some() { return None; }
+        block.rich.link(start..end, href).ok()?;
+        if note && !href.is_empty() { block.rich.note(); }
+        sync(&mut source, &mut blocks);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_link_data(
+    xml: *const std::ffi::c_char,
+    index: usize,
+    start: usize,
+    end: usize,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let rich = &blocks.get(index)?.rich;
+        let range = start..end;
+        CString::new(serde_json::json!({"href":rich.href(range.clone()).unwrap_or_default(),"note":rich.is_note(range)}).to_string())
+            .ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

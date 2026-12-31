@@ -14,6 +14,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QCheckBox>
 #include <QStringList>
 #include <QPlainTextEdit>
 #include <QColor>
@@ -70,6 +71,8 @@ extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_set_metadata_field(const char *xml, const char *group, const char *tag, size_t index, const char *value);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
+extern "C" char *fb2_rust_set_link(const char *xml, size_t index, size_t start, size_t end, const char *href, bool note);
+extern "C" char *fb2_rust_link_data(const char *xml, size_t index, size_t start, size_t end);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -192,6 +195,9 @@ public:
         addFormatAction(format_menu, QStringLiteral("Нижний индекс"), QKeySequence(), "sub");
         addFormatAction(format_menu, QStringLiteral("Подчёркнутый"), QKeySequence(), "underline");
         addFormatAction(format_menu, QStringLiteral("Код"), QKeySequence(), "code");
+        format_menu->addSeparator();
+        add(format_menu, QStringLiteral("Ссылка…"), QKeySequence(Qt::CTRL | Qt::Key_L), &MainWindow::editLink);
+        add(format_menu, QStringLiteral("Сноска…"), QKeySequence(Qt::CTRL | Qt::Key_W), &MainWindow::editFootnote);
         format_menu->addSeparator();
         addFormatAction(format_menu, QStringLiteral("Снять форматирование"), QKeySequence(), "clear");
         QToolBar *format_bar = addToolBar(QStringLiteral("Форматирование"));
@@ -364,6 +370,60 @@ private:
         fb2_rust_string_free(formatted);
         dirty_ = true;
         statusBar()->showMessage(QStringLiteral("Форматирование применено · не забудьте сохранить"), 3500);
+    }
+
+    void editLink() { showLinkDialog(false); }
+    void editFootnote() { showLinkDialog(true); }
+
+    void showLinkDialog(bool is_note) {
+        if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для работы со ссылками"), 3500); return; }
+        QTextCursor cursor = editor_->textCursor();
+        if (!cursor.hasSelection()) {
+            cursor.select(QTextCursor::WordUnderCursor);
+            if (!cursor.hasSelection()) { statusBar()->showMessage(QStringLiteral("Выделите текст ссылки"), 3000); return; }
+        }
+        if (cursor.blockNumber() != editor_->document()->findBlock(cursor.selectionEnd()).blockNumber()) {
+            statusBar()->showMessage(QStringLiteral("Ссылка должна находиться внутри одного абзаца"), 3500); return;
+        }
+        const QTextBlock block = cursor.block();
+        const int start_chars = cursor.selectionStart() - block.position();
+        const int end_chars = cursor.selectionEnd() - block.position();
+        const QString block_text = block.text();
+        const size_t start = static_cast<size_t>(block_text.left(start_chars).toUtf8().size());
+        const size_t end = static_cast<size_t>(block_text.left(end_chars).toUtf8().size());
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray current_text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), current_text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Ссылка"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+        const QString base_xml = QString::fromUtf8(synced);
+        fb2_rust_string_free(synced);
+        const QByteArray source = base_xml.toUtf8();
+        char *link_raw = fb2_rust_link_data(source.constData(), static_cast<size_t>(block.blockNumber()), start, end);
+        QJsonObject current_link;
+        if (link_raw) { current_link = QJsonDocument::fromJson(QByteArray(link_raw)).object(); fb2_rust_string_free(link_raw); }
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Ссылка или сноска"));
+        auto *layout = new QFormLayout(&dialog);
+        auto *href = new QLineEdit(current_link.value("href").toString(), &dialog);
+        href->setPlaceholderText(QStringLiteral("#id или https://…"));
+        auto *note = new QCheckBox(QStringLiteral("Это сноска"), &dialog);
+        note->setChecked(is_note || current_link.value("note").toBool());
+        layout->addRow(QStringLiteral("Адрес:"), href);
+        layout->addRow(QString(), note);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+        layout->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const QByteArray target = href->text().toUtf8();
+        char *updated = fb2_rust_set_link(source.constData(), static_cast<size_t>(block.blockNumber()), start, end,
+            target.constData(), note->isChecked());
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Ссылка"), QStringLiteral("Не удалось изменить ссылку в выбранном фрагменте.")); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        refreshBlockInfo();
+        statusBar()->showMessage(target.isEmpty() ? QStringLiteral("Ссылка удалена") : QStringLiteral("Ссылка добавлена · сохраните книгу"), 3500);
     }
 
     void makeSection() {
