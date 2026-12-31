@@ -183,6 +183,28 @@ public:
         source_action->setShortcut(QKeySequence(Qt::Key_F6));
         connect(source_action, &QAction::triggered, this, [this] { toggleSourceMode(); });
         connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
+        editor_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(editor_, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+            auto *context = editor_->createStandardContextMenu();
+            const QTextCursor selection = editor_->textCursor();
+            if (selection.hasSelection()) {
+                context->addSeparator();
+                auto add_context = [this, context, selection](const QString &label, auto action) {
+                    QAction *item = context->addAction(label);
+                    connect(item, &QAction::triggered, this, [this, selection, action] {
+                        editor_->setTextCursor(selection);
+                        action();
+                    });
+                };
+                add_context(QStringLiteral("Полужирный"), [this] { formatSelection("strong"); });
+                add_context(QStringLiteral("Курсив"), [this] { formatSelection("emphasis"); });
+                add_context(QStringLiteral("Ссылка…"), [this] { editLink(); });
+                add_context(QStringLiteral("Сноска…"), [this] { editFootnote(); });
+                add_context(QStringLiteral("Снять форматирование"), [this] { formatSelection("clear"); });
+            }
+            context->exec(editor_->mapToGlobal(point));
+            delete context;
+        });
         connect(xml_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_source_) dirty_ = true; });
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
