@@ -20,6 +20,7 @@
 #include <QFormLayout>
 #include <QLineEdit>
 #include <QCheckBox>
+#include <QMimeDatabase>
 #include <QStringList>
 #include <QPlainTextEdit>
 #include <QColor>
@@ -74,6 +75,7 @@ extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
 extern "C" char *fb2_rust_image_list(const char *xml);
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
+extern "C" char *fb2_rust_embed_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
 extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
@@ -266,6 +268,7 @@ public:
         QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
+        add(service_menu, QStringLiteral("Встроить изображение из файла…"), QKeySequence(), &MainWindow::embedImageFile);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
@@ -956,6 +959,40 @@ private:
         statusBar()->showMessage(message.isEmpty() ? QStringLiteral("Скрипт выполнен · сохраните книгу") : message, 6000);
     }
 
+    void embedImageFile() {
+        const int block = editor_->textCursor().blockNumber();
+        if (block < 0 || block >= block_info_data_.size()
+            || block_info_data_.at(block).toObject().value("kind").toString() != QStringLiteral("Рисунок")) {
+            statusBar()->showMessage(QStringLiteral("Поставьте курсор на строку рисунка"), 3000);
+            return;
+        }
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Встроить изображение"), QString(),
+            QStringLiteral("Изображения (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;Все файлы (*.*)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Изображение"), file.errorString()); return; }
+        if (file.size() > 64 * 1024 * 1024) { QMessageBox::warning(this, QStringLiteral("Изображение"), QStringLiteral("Размер файла превышает 64 МБ.")); return; }
+        const QByteArray encoded = file.readAll().toBase64();
+        const QByteArray source = xml_.toUtf8();
+        const QByteArray id = QStringLiteral("img_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-'))).toUtf8();
+        const QByteArray content_type = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent).name().toUtf8();
+        char *updated = fb2_rust_embed_image(source.constData(), static_cast<size_t>(block), id.constData(), content_type.constData(), encoded.constData());
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Изображение"), QStringLiteral("Не удалось встроить изображение в книгу.")); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        const QByteArray updated_bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(updated_bytes.constData());
+        if (rendered) {
+            loading_source_ = true;
+            editor_->setPlainText(QString::fromUtf8(rendered));
+            loading_source_ = false;
+            fb2_rust_string_free(rendered);
+        }
+        dirty_ = true;
+        rebuildTree();
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Изображение встроено · сохраните книгу"), 3500);
+    }
     void chooseImageAttachment() {
         const int block = editor_->textCursor().blockNumber();
         if (block < 0 || block >= block_info_data_.size()

@@ -622,6 +622,45 @@ pub unsafe extern "C" fn fb2_rust_set_image(xml: *const std::ffi::c_char, block_
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_embed_image(
+    xml: *const std::ffi::c_char,
+    block_index: usize,
+    id: *const std::ffi::c_char,
+    content_type: *const std::ffi::c_char,
+    encoded_data: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || id.is_null() || content_type.is_null() || encoded_data.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let id = CStr::from_ptr(id).to_str().ok()?;
+        let content_type = CStr::from_ptr(content_type).to_str().ok()?;
+        let encoded_data = CStr::from_ptr(encoded_data).to_str().ok()?;
+        if id.trim().is_empty() || encoded_data.is_empty() || !encoded_data.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) { return None; }
+        let blocks = parse(source).ok()?;
+        if blocks.get(block_index)?.kind != "Рисунок" { return None; }
+        let doc = roxmltree::Document::parse(source).ok()?;
+        if doc.descendants().any(|node| node.attribute("id") == Some(id)) { return None; }
+        let root = doc.root_element();
+        let close = root.range().start + source[root.range()].rfind("</")?;
+        let id_xml = id.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let type_xml = content_type.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let binary = format!("<binary id=\"{id_xml}\" content-type=\"{type_xml}\">{encoded_data}</binary>");
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(close, &binary);
+        let intermediate = CString::new(output).ok()?;
+        let id_c = CString::new(id).ok()?;
+        let linked = unsafe { fb2_rust_set_image(intermediate.as_ptr(), block_index, id_c.as_ptr()) };
+        if linked.is_null() { return None; }
+        let output = unsafe { CStr::from_ptr(linked).to_str().ok()?.to_owned() };
+        unsafe { fb2_rust_string_free(linked) };
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_table_data(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
