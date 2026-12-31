@@ -421,6 +421,12 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
     Ok(list)
 }
 
+fn table_line(block: &Block) -> Option<String> {
+    let table = block.table.as_ref()?;
+    let columns = table.rows.iter().map(|row| row.cells.iter().map(|cell| cell.span("colspan")).sum::<usize>()).max().unwrap_or(0);
+    Some(format!("⟦ Таблица: {} строк × {} столбцов ⟧", table.rows.len(), columns))
+}
+
 impl Block {
     // Пустая строка имеет собственный тег FB2, но редактируется как абзац.
     pub fn refresh_line(&mut self) {
@@ -486,7 +492,7 @@ pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut s
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
-        let text = blocks.iter().map(|b| b.rich.text.replace(['\n', '\r'], " ")).collect::<Vec<_>>().join("\n");
+        let text = blocks.iter().map(|b| table_line(b).unwrap_or_else(|| b.rich.text.replace(['\n', '\r'], " "))).collect::<Vec<_>>().join("\n");
         CString::new(text).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
@@ -627,7 +633,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             // section headings, tables, and other structural elements.
             if lines.len().checked_add(blocks.len())? > 2_000_000
                 || lines.len().checked_mul(blocks.len())? > 2_000_000 { return None; }
-            let old = blocks.iter().map(|b| b.rich.text.as_str()).collect::<Vec<_>>();
+            let old = blocks.iter().map(|b| table_line(b).unwrap_or_else(|| b.rich.text.clone())).collect::<Vec<_>>();
             let n = old.len();
             let m = lines.len();
             let width = m + 1;
@@ -636,7 +642,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             for j in 0..=m { cost[j] = j as u32; }
             for i in 1..=n {
                 for j in 1..=m {
-                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1] == lines[j - 1] { 0 } else { 1 };
+                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1].as_str() == lines[j - 1] { 0 } else { 1 };
                     let del = cost[(i - 1) * width + j] + 1;
                     let ins = cost[i * width + j - 1] + 1;
                     cost[i * width + j] = sub.min(del).min(ins);
@@ -647,7 +653,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             let (mut i, mut j) = (n, m);
             while i > 0 || j > 0 {
                 if i > 0 && j > 0 {
-                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1] == lines[j - 1] { 0 } else { 1 };
+                    let sub = cost[(i - 1) * width + j - 1] + if old[i - 1].as_str() == lines[j - 1] { 0 } else { 1 };
                     if cost[i * width + j] == sub {
                         new_to_old[j - 1] = Some(i - 1);
                         old_used[i - 1] = true;
@@ -688,6 +694,10 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
         }
         for (block, line) in blocks.iter_mut().zip(lines) {
             let value = line.trim_end_matches('\r');
+            if block.table.is_some() {
+                if table_line(block).as_deref() != Some(value) { return None; }
+                continue;
+            }
             if block.rich.text != value {
                 let old = block.rich.text.chars().collect::<Vec<_>>();
                 let new = value.chars().collect::<Vec<_>>();
