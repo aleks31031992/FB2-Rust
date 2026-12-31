@@ -13,6 +13,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QUrl>
 #include <QTabWidget>
 #include <QLabel>
 #include <QStatusBar>
@@ -111,15 +112,19 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override {
-        if (!dirty_) { event->accept(); return; }
-        const auto choice = QMessageBox::question(this, QStringLiteral("Сохранение"), QStringLiteral("Сохранить изменения?"),
-            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-        if (choice == QMessageBox::Save) { save(); if (dirty_) event->ignore(); else event->accept(); }
-        else if (choice == QMessageBox::Discard) event->accept();
-        else event->ignore();
+        event->setAccepted(maybeSave());
     }
 
 private:
+    bool maybeSave() {
+        if (!dirty_) return true;
+        const auto choice = QMessageBox::question(this, QStringLiteral("Сохранение"), QStringLiteral("Сохранить изменения?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        if (choice == QMessageBox::Discard) return true;
+        if (choice == QMessageBox::Cancel) return false;
+        save();
+        return !dirty_;
+    }
     void add(QMenu *menu, const QString &label, QKeySequence shortcut, void (MainWindow::*slot)()) {
         QAction *action = menu->addAction(label);
         action->setShortcut(shortcut);
@@ -159,6 +164,7 @@ private:
     }
 
     void open() {
+        if (!maybeSave()) return;
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Открыть FB2"), QString(), QStringLiteral("FB2 (*.fb2);;Все файлы (*.*)"));
         if (path.isEmpty()) return;
         QFile file(path);

@@ -541,10 +541,14 @@ pub unsafe extern "C" fn fb2_rust_set_metadata(xml: *const std::ffi::c_char, tit
         for (tag, value) in [("book-title", title), ("lang", language)] {
             let node = doc.descendants().find(|n| n.has_tag_name((NS, tag)))?;
             let raw = &source[node.range()];
-            let content_start = node.range().start + raw.find('>')? + 1;
-            let content_end = node.range().start + raw.rfind("</")?;
             let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            edits.push((content_start..content_end, escaped));
+            if raw.trim_end().ends_with("/>") {
+                edits.push((node.range(), format!("<{tag}>{escaped}</{tag}>")));
+            } else {
+                let content_start = node.range().start + raw.find('>')? + 1;
+                let content_end = node.range().start + raw.rfind("</")?;
+                edits.push((content_start..content_end, escaped));
+            }
         }
         for (range, value) in edits.into_iter().rev() { source.replace_range(range, &value); }
         CString::new(source).ok().map(CString::into_raw)
