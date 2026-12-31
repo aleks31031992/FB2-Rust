@@ -55,6 +55,16 @@ public:
         QAction *quit = menu->addAction(QStringLiteral("Выход"));
         quit->setShortcut(QKeySequence::Quit);
         connect(quit, &QAction::triggered, this, [this] { close(); });
+        QMenu *edit_menu = menuBar()->addMenu(QStringLiteral("Правка"));
+        QAction *undo_action = edit_menu->addAction(QStringLiteral("Отменить"));
+        undo_action->setShortcut(QKeySequence::Undo);
+        connect(undo_action, &QAction::triggered, editor_, &QTextEdit::undo);
+        QAction *redo_action = edit_menu->addAction(QStringLiteral("Повторить"));
+        redo_action->setShortcut(QKeySequence::Redo);
+        connect(redo_action, &QAction::triggered, editor_, &QTextEdit::redo);
+        edit_menu->addSeparator();
+        add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
+        add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
         connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
@@ -70,10 +80,10 @@ public:
         addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
-        auto *block_info = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
-        block_info->setWordWrap(true);
-        block_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-        tabs->addTab(block_info, QStringLiteral("Блок"));
+        block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
+        block_info_->setWordWrap(true);
+        block_info_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        tabs->addTab(block_info_, QStringLiteral("Блок"));
         auto *book_info = new QLabel(QStringLiteral("Редактор FB2 · движок обработки на Rust"), tabs);
         book_info->setWordWrap(true);
         book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
@@ -82,8 +92,11 @@ public:
         addDockWidget(Qt::RightDockWidgetArea, dock);
         statusBar()->showMessage(QStringLiteral("Готово"));
         connect(editor_, &QTextEdit::cursorPositionChanged, this, [this] {
+            const auto cursor = editor_->textCursor();
             statusBar()->showMessage(QStringLiteral("Блок %1 · позиция %2")
-                .arg(editor_->textCursor().blockNumber() + 1).arg(editor_->textCursor().positionInBlock() + 1));
+                .arg(cursor.blockNumber() + 1).arg(cursor.positionInBlock() + 1));
+            block_info_->setText(QStringLiteral("Блок %1\nСимволов: %2\n\n%3")
+                .arg(cursor.blockNumber() + 1).arg(cursor.block().text().size()).arg(cursor.block().text().left(300)));
         });
     }
 
@@ -177,6 +190,25 @@ private:
         lastFind_ = needle;
         if (!editor_->find(needle)) { editor_->moveCursor(QTextCursor::Start); editor_->find(needle); }
     }
+    void replaceText() {
+        bool ok = false;
+        const QString needle = QInputDialog::getText(this, QStringLiteral("Заменить"), QStringLiteral("Найти:"), QLineEdit::Normal, lastFind_, &ok);
+        if (!ok || needle.isEmpty()) return;
+        lastFind_ = needle;
+        const QString replacement = QInputDialog::getText(this, QStringLiteral("Заменить"), QStringLiteral("Заменить на:"), QLineEdit::Normal, QString(), &ok);
+        if (!ok) return;
+        QTextCursor cursor = editor_->textCursor();
+        cursor.beginEditBlock();
+        cursor.movePosition(QTextCursor::Start);
+        int count = 0;
+        while (editor_->find(needle)) {
+            QTextCursor found = editor_->textCursor();
+            found.insertText(replacement);
+            ++count;
+        }
+        cursor.endEditBlock();
+        statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
+    }
     void rebuildTree() {
         tree_->clear();
         const QByteArray source = xml_.toUtf8();
@@ -205,6 +237,7 @@ private:
     QString path_;
     QString xml_;
     QString lastFind_;
+    QLabel *block_info_ = nullptr;
     bool dirty_ = false;
 };
 
