@@ -50,6 +50,9 @@
 #include <QGridLayout>
 #include <QPair>
 #include <QVector>
+#include <QStackedWidget>
+#include <QSyntaxHighlighter>
+#include <QFontDatabase>
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
@@ -68,6 +71,41 @@ extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
+class XmlHighlighter final : public QSyntaxHighlighter {
+public:
+    explicit XmlHighlighter(QTextDocument *document) : QSyntaxHighlighter(document) {
+        tag_.setForeground(QColor(QStringLiteral("#315c91")));
+        attribute_.setForeground(QColor(QStringLiteral("#7950a1")));
+        value_.setForeground(QColor(QStringLiteral("#3d704d")));
+        comment_.setForeground(QColor(QStringLiteral("#77808a")));
+    }
+protected:
+    void highlightBlock(const QString &text) override {
+        const QRegularExpression comments(QStringLiteral("<!--.*?-->"));
+        auto comment = comments.globalMatch(text);
+        while (comment.hasNext()) { const auto match = comment.next(); setFormat(match.capturedStart(), match.capturedLength(), comment_); }
+        const QRegularExpression tags(QStringLiteral("</?[^>]+>"));
+        auto tag = tags.globalMatch(text);
+        while (tag.hasNext()) {
+            const auto match = tag.next();
+            setFormat(match.capturedStart(), match.capturedLength(), tag_);
+            const QString fragment = match.captured();
+            const QRegularExpression attributes(QStringLiteral("([A-Za-z_:][\\w:.-]*)(\\s*=\\s*)(\\\"[^\\\"]*\\\"|'[^']*')"));
+            auto attribute = attributes.globalMatch(fragment);
+            while (attribute.hasNext()) {
+                const auto part = attribute.next();
+                setFormat(match.capturedStart() + part.capturedStart(1), part.capturedLength(1), attribute_);
+                setFormat(match.capturedStart() + part.capturedStart(3), part.capturedLength(3), value_);
+            }
+        }
+    }
+private:
+    QTextCharFormat tag_;
+    QTextCharFormat attribute_;
+    QTextCharFormat value_;
+    QTextCharFormat comment_;
+};
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
@@ -77,6 +115,13 @@ public:
         tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         editor_ = new QTextEdit;
         editor_->setAcceptRichText(false);
+        xml_editor_ = new QPlainTextEdit;
+        xml_editor_->setLineWrapMode(QPlainTextEdit::NoWrap);
+        xml_editor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        new XmlHighlighter(xml_editor_->document());
+        editor_stack_ = new QStackedWidget;
+        editor_stack_->addWidget(editor_);
+        editor_stack_->addWidget(xml_editor_);
 
         auto *tree_panel = new QWidget;
         auto *tree_layout = new QVBoxLayout(tree_panel);
@@ -92,7 +137,7 @@ public:
         connect(indent_button, &QPushButton::clicked, this, [this] { moveSection(true); });
         auto *splitter = new QSplitter;
         splitter->addWidget(tree_panel);
-        splitter->addWidget(editor_);
+        splitter->addWidget(editor_stack_);
         splitter->setStretchFactor(1, 1);
         setCentralWidget(splitter);
         resize(1100, 760);
@@ -126,7 +171,12 @@ public:
         edit_menu->addSeparator();
         add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
+        QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
+        QAction *source_action = view_menu->addAction(QStringLiteral("Исходный XML / редактор"));
+        source_action->setShortcut(QKeySequence(Qt::Key_F6));
+        connect(source_action, &QAction::triggered, this, [this] { toggleSourceMode(); });
         connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
+        connect(xml_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_source_) dirty_ = true; });
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
             if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
         });
@@ -228,6 +278,42 @@ private:
         if (choice == QMessageBox::Cancel) return false;
         save();
         return !dirty_;
+    }
+
+    void toggleSourceMode() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте FB2-файл"), 3000); return; }
+        if (!source_mode_) {
+            const QByteArray source = xml_.toUtf8();
+            const QByteArray text = editor_->toPlainText().toUtf8();
+            char *updated = fb2_rust_update(source.constData(), text.constData());
+            if (!updated) { QMessageBox::warning(this, QStringLiteral("Исходный XML"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в редакторе.")); return; }
+            xml_ = QString::fromUtf8(updated);
+            fb2_rust_string_free(updated);
+            loading_source_ = true;
+            xml_editor_->setPlainText(xml_);
+            loading_source_ = false;
+            source_mode_ = true;
+            editor_stack_->setCurrentWidget(xml_editor_);
+            statusBar()->showMessage(QStringLiteral("Режим исходного XML · F6 возвращает в редактор"), 4000);
+            return;
+        }
+        const QString candidate = xml_editor_->toPlainText();
+        const QByteArray bytes = candidate.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::warning(this, QStringLiteral("Некорректный FB2"), QStringLiteral("XML не разобран. Исправьте ошибки перед возвратом в редактор.")); return; }
+        const QString text = QString::fromUtf8(rendered);
+        fb2_rust_string_free(rendered);
+        xml_ = candidate;
+        loading_source_ = true;
+        editor_->setPlainText(text);
+        loading_source_ = false;
+        source_mode_ = false;
+        editor_stack_->setCurrentWidget(editor_);
+        rebuildTree();
+        refreshBlockInfo();
+        updateBookInfo();
+        refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Возврат в режим редактора"), 3000);
     }
     void add(QMenu *menu, const QString &label, QKeySequence shortcut, void (MainWindow::*slot)()) {
         QAction *action = menu->addAction(label);
@@ -339,6 +425,8 @@ private:
         if (!rendered) { QMessageBox::warning(this, QStringLiteral("Ошибка FB2"), QStringLiteral("Не удалось прочитать структуру книги")); return; }
         editor_->setPlainText(QString::fromUtf8(rendered));
         fb2_rust_string_free(rendered);
+        source_mode_ = false;
+        editor_stack_->setCurrentWidget(editor_);
         rebuildTree();
         refreshBlockInfo();
         updateBookInfo();
@@ -354,7 +442,21 @@ private:
         if (!path.isEmpty()) { path_ = path; write(path); }
     }
     void write(const QString &path) {
-        const QByteArray xml_bytes = xml_.toUtf8();
+        QString base_xml = source_mode_ ? xml_editor_->toPlainText() : xml_;
+        if (source_mode_) {
+            const QByteArray candidate = base_xml.toUtf8();
+            char *rendered = fb2_rust_render(candidate.constData());
+            if (!rendered) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Исходный XML содержит ошибку и не может быть сохранён как FB2.")); return; }
+            fb2_rust_string_free(rendered);
+        } else {
+            const QByteArray source = base_xml.toUtf8();
+            const QByteArray text = editor_->toPlainText().toUtf8();
+            char *synced = fb2_rust_update(source.constData(), text.constData());
+            if (!synced) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
+            base_xml = QString::fromUtf8(synced);
+            fb2_rust_string_free(synced);
+        }
+        const QByteArray xml_bytes = base_xml.toUtf8();
         const QString annotation_text = annotation_editor_->toPlainText();
         const QString history_text = history_editor_->toPlainText();
         const QByteArray annotation_bytes = annotation_text.toUtf8();
@@ -363,17 +465,24 @@ private:
         const char *history_arg = history_text == original_history_ ? nullptr : history_bytes.constData();
         char *with_metadata = fb2_rust_set_metadata(xml_bytes.constData(), nullptr, nullptr, annotation_arg, history_arg);
         if (!with_metadata) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Не удалось обновить аннотацию или историю.")); return; }
-        const QByteArray text_bytes = editor_->toPlainText().toUtf8();
-        char *updated = fb2_rust_update(with_metadata, text_bytes.constData());
-        fb2_rust_string_free(with_metadata);
-        if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
+        char *updated = with_metadata;
+        if (!source_mode_) {
+            const QByteArray text_bytes = editor_->toPlainText().toUtf8();
+            updated = fb2_rust_update(with_metadata, text_bytes.constData());
+            fb2_rust_string_free(with_metadata);
+            if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
+        }
         const QString updated_xml = QString::fromUtf8(updated);
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly)) { fb2_rust_string_free(updated); QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
         file.write(updated);
         fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
-        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields(); }
+        else {
+            xml_ = updated_xml;
+            if (source_mode_) { loading_source_ = true; xml_editor_->setPlainText(xml_); loading_source_ = false; }
+            dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        }
     }
     void findText() {
         bool ok = false;
@@ -698,6 +807,8 @@ private:
 
     QTreeWidget *tree_ = nullptr;
     QTextEdit *editor_ = nullptr;
+    QPlainTextEdit *xml_editor_ = nullptr;
+    QStackedWidget *editor_stack_ = nullptr;
     QString path_;
     QString xml_;
     QString lastFind_;
@@ -713,6 +824,8 @@ private:
     QString original_annotation_;
     QString original_history_;
     bool loading_fields_ = false;
+    bool loading_source_ = false;
+    bool source_mode_ = false;
     bool dirty_ = false;
 };
 
