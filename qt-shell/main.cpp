@@ -12,6 +12,7 @@
 #include <QDockWidget>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDesktopServices>
 #include <QFormLayout>
 #include <QLineEdit>
 #include <QCheckBox>
@@ -35,6 +36,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSplitter>
@@ -56,6 +58,8 @@
 #include <QFontDatabase>
 #include <QHash>
 #include <QScrollArea>
+#include <functional>
+#include <utility>
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_validate(const char *xml);
@@ -114,6 +118,24 @@ private:
     QTextCharFormat comment_;
 };
 
+class LinkTextEdit final : public QTextEdit {
+public:
+    using CtrlClickHandler = std::function<void(QTextCursor)>;
+    using QTextEdit::QTextEdit;
+    void setCtrlClickHandler(CtrlClickHandler handler) { ctrl_click_handler_ = std::move(handler); }
+protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::ControlModifier) && ctrl_click_handler_) {
+            QTextCursor cursor = cursorForPosition(event->pos());
+            cursor.select(QTextCursor::WordUnderCursor);
+            if (cursor.hasSelection()) { ctrl_click_handler_(cursor); event->accept(); return; }
+        }
+        QTextEdit::mousePressEvent(event);
+    }
+private:
+    CtrlClickHandler ctrl_click_handler_;
+};
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
@@ -121,8 +143,10 @@ public:
         tree_->setHeaderLabel(QStringLiteral("Секции"));
         tree_->setMinimumWidth(240);
         tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
-        editor_ = new QTextEdit;
+        auto *link_editor = new LinkTextEdit;
+        editor_ = link_editor;
         editor_->setAcceptRichText(false);
+        link_editor->setCtrlClickHandler([this](QTextCursor cursor) { editor_->setTextCursor(cursor); gotoLinkTarget(); });
         xml_editor_ = new QPlainTextEdit;
         xml_editor_->setLineWrapMode(QPlainTextEdit::NoWrap);
         xml_editor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -414,6 +438,16 @@ private:
         const size_t start = static_cast<size_t>(block_text.left(start_chars).toUtf8().size());
         const size_t end = static_cast<size_t>(block_text.left(end_chars).toUtf8().size());
         const QByteArray source = xml_.toUtf8();
+        char *data = fb2_rust_link_data(source.constData(), static_cast<size_t>(block.blockNumber()), start, end);
+        if (!data) { statusBar()->showMessage(QStringLiteral("На этом тексте нет ссылки"), 3000); return; }
+        const auto link = QJsonDocument::fromJson(QByteArray(data)).object();
+        fb2_rust_string_free(data);
+        const QString href = link.value("href").toString();
+        if (href.isEmpty()) { statusBar()->showMessage(QStringLiteral("На этом тексте нет ссылки"), 3000); return; }
+        if (!href.startsWith(QLatin1Char('#'))) {
+            if (!QDesktopServices::openUrl(QUrl(href))) statusBar()->showMessage(QStringLiteral("Не удалось открыть внешний адрес"), 3500);
+            return;
+        }
         char *raw = fb2_rust_link_target(source.constData(), static_cast<size_t>(block.blockNumber()), start, end);
         if (!raw) { statusBar()->showMessage(QStringLiteral("Внутренняя цель ссылки не найдена"), 3500); return; }
         bool ok = false;
