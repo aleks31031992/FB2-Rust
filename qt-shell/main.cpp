@@ -19,6 +19,9 @@
 #include <QColor>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
+#include <QTextImageFormat>
+#include <QImage>
+#include <QTextDocument>
 #include <QFont>
 #include <QPushButton>
 #include <QHBoxLayout>
@@ -44,6 +47,7 @@
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
+extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
@@ -490,6 +494,34 @@ private:
             }
             block_cursor.select(QTextCursor::BlockUnderCursor);
             block_cursor.mergeCharFormat(character_format);
+            if (kind == QStringLiteral("Рисунок") && !block.text().contains(QChar::ObjectReplacementCharacter)) {
+                const auto refs = info.value("images").toArray();
+                if (!refs.isEmpty()) {
+                    const QByteArray source = xml_.toUtf8();
+                    const QByteArray reference = refs.first().toString().toUtf8();
+                    char *raw_image = fb2_rust_image_data(source.constData(), reference.constData());
+                    if (raw_image) {
+                        const auto image_data = QJsonDocument::fromJson(QByteArray(raw_image)).object();
+                        fb2_rust_string_free(raw_image);
+                        const QByteArray encoded = image_data.value("data").toString().toLatin1();
+                        QImage image;
+                        if (image.loadFromData(QByteArray::fromBase64(encoded))) {
+                            QString image_id = QString::fromUtf8(reference);
+                            if (image_id.startsWith(QLatin1Char('#'))) image_id.remove(0, 1);
+                            const QString resource_name = QStringLiteral("fb2-image:///%1").arg(image_id);
+                            editor_->document()->addResource(QTextDocument::ImageResource, QUrl(resource_name), image);
+                            QTextImageFormat image_format;
+                            image_format.setName(resource_name);
+                            const qreal width = qMin<qreal>(image.width(), 420.0);
+                            image_format.setWidth(width);
+                            image_format.setHeight(image.height() * width / image.width());
+                            block_cursor.select(QTextCursor::BlockUnderCursor);
+                            block_cursor.removeSelectedText();
+                            block_cursor.insertImage(image_format);
+                        }
+                    }
+                }
+            }
             block = block.next();
             ++index;
         }

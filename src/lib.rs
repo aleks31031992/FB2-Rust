@@ -531,9 +531,25 @@ pub unsafe extern "C" fn fb2_rust_block_info(xml: *const std::ffi::c_char) -> *m
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
         let info = blocks.iter().enumerate().map(|(index, b)| serde_json::json!({
-            "index": index, "kind": b.kind, "depth": b.depth, "heading": b.heading, "text": b.rich.text
+            "index": index, "kind": b.kind, "depth": b.depth, "heading": b.heading, "text": b.rich.text, "images": b.images
         })).collect::<Vec<_>>();
         CString::new(serde_json::to_string(&info).ok()?).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_image_data(xml: *const std::ffi::c_char, reference: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || reference.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let reference = CStr::from_ptr(reference).to_str().ok()?.trim_start_matches('#');
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let binary = doc.descendants().find(|n| n.has_tag_name("binary") && n.attribute("id") == Some(reference))?;
+        let data = binary.text().unwrap_or_default();
+        let content_type = binary.attribute("content-type").unwrap_or("image/png");
+        CString::new(serde_json::json!({"data":data,"content_type":content_type}).to_string()).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
@@ -771,7 +787,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
         for (block, line) in blocks.iter_mut().zip(lines) {
             let value = line.trim_end_matches('\r');
             if let Some(placeholder) = placeholder_line(block) {
-                if placeholder != value { return None; }
+                if placeholder != value && !(block.kind == "Рисунок" && value == "\u{fffc}") { return None; }
                 continue;
             }
             if block.rich.text != value {
