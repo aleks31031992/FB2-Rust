@@ -493,6 +493,21 @@ pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut s
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_outline(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let outline = blocks.iter().enumerate().filter(|(_, b)| b.kind == "Заголовок секции")
+            .map(|(index, b)| serde_json::json!({"index": index, "depth": b.depth, "title": b.rich.text}))
+            .collect::<Vec<_>>();
+        CString::new(serde_json::to_string(&outline).ok()?).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }

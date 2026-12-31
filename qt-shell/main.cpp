@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
@@ -16,6 +18,7 @@
 #include <QTreeWidget>
 
 extern "C" char *fb2_rust_render(const char *xml);
+extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -56,7 +59,7 @@ protected:
         if (!dirty_) { event->accept(); return; }
         const auto choice = QMessageBox::question(this, QStringLiteral("Сохранение"), QStringLiteral("Сохранить изменения?"),
             QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-        if (choice == QMessageBox::Save) { save(); event->accept(); }
+        if (choice == QMessageBox::Save) { save(); if (dirty_) event->ignore(); else event->accept(); }
         else if (choice == QMessageBox::Discard) event->accept();
         else event->ignore();
     }
@@ -78,9 +81,9 @@ private:
         if (!rendered) { QMessageBox::warning(this, QStringLiteral("Ошибка FB2"), QStringLiteral("Не удалось прочитать структуру книги")); return; }
         editor_->setPlainText(QString::fromUtf8(rendered));
         fb2_rust_string_free(rendered);
+        rebuildTree();
         path_ = path;
         dirty_ = false;
-        rebuildTree();
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
     }
 
@@ -111,21 +114,24 @@ private:
     }
     void rebuildTree() {
         tree_->clear();
-        const QString text = editor_->toPlainText();
-        QRegularExpression section(QStringLiteral("<section\\b"), QRegularExpression::CaseInsensitiveOption);
-        auto matches = section.globalMatch(text);
-        int number = 1;
-        while (matches.hasNext()) {
-            const auto match = matches.next();
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_outline(source.constData());
+        if (!raw) return;
+        const auto outline = QJsonDocument::fromJson(QByteArray(raw)).array();
+        fb2_rust_string_free(raw);
+        QVector<QTreeWidgetItem *> levels;
+        for (const auto &value : outline) {
+            const auto object = value.toObject();
+            const int depth = qBound(1, object.value("depth").toInt(), 64);
             auto *item = new QTreeWidgetItem;
-            item->setText(0, QStringLiteral("Секция %1").arg(number++));
-            item->setData(0, Qt::UserRole, text.left(match.capturedStart()).count('\n'));
-            tree_->addTopLevelItem(item);
-        }
-        if (tree_->topLevelItemCount() == 0) {
-            auto *item = new QTreeWidgetItem;
-            item->setText(0, QStringLiteral("Текст документа"));
-            tree_->addTopLevelItem(item);
+            item->setText(0, object.value("title").toString().trimmed());
+            item->setData(0, Qt::UserRole, object.value("index").toInt());
+            if (depth == 1) tree_->addTopLevelItem(item);
+            else if (levels.size() >= depth - 1 && levels[depth - 2]) levels[depth - 2]->addChild(item);
+            else tree_->addTopLevelItem(item);
+            if (levels.size() < depth) levels.resize(depth);
+            levels[depth - 1] = item;
+            for (int i = depth; i < levels.size(); ++i) levels[i] = nullptr;
         }
     }
 
