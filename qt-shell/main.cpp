@@ -53,6 +53,8 @@
 #include <QStackedWidget>
 #include <QSyntaxHighlighter>
 #include <QFontDatabase>
+#include <QHash>
+#include <QScrollArea>
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_validate(const char *xml);
@@ -66,6 +68,7 @@ extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, si
 extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
+extern "C" char *fb2_rust_set_metadata_field(const char *xml, const char *group, const char *tag, size_t index, const char *value);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
@@ -574,23 +577,55 @@ private:
         fb2_rust_string_free(raw);
         QDialog dialog(this);
         dialog.setWindowTitle(QStringLiteral("Данные книги"));
-        auto *layout = new QFormLayout(&dialog);
-        auto *title = new QLineEdit(info.value("title").toString(), &dialog);
-        auto *language = new QLineEdit(info.value("language").toString(), &dialog);
-        layout->addRow(QStringLiteral("Заглавие:"), title);
-        layout->addRow(QStringLiteral("Язык:"), language);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *tabs = new QTabWidget(&dialog);
+        const QStringList groups{QStringLiteral("title-info"), QStringLiteral("src-title-info"), QStringLiteral("document-info"), QStringLiteral("publish-info")};
+        const QStringList titles{QStringLiteral("Книга"), QStringLiteral("Оригинал"), QStringLiteral("Документ"), QStringLiteral("Издание")};
+        QHash<QString, QFormLayout *> forms;
+        for (int i = 0; i < groups.size(); ++i) {
+            auto *scroll = new QScrollArea(tabs);
+            scroll->setWidgetResizable(true);
+            auto *page = new QWidget(scroll);
+            auto *form = new QFormLayout(page);
+            form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+            scroll->setWidget(page);
+            tabs->addTab(scroll, titles[i]);
+            forms.insert(groups[i], form);
+        }
+        QVector<QPair<QJsonObject, QLineEdit *>> edits;
+        for (const auto &entry : info.value("fields").toArray()) {
+            const auto field = entry.toObject();
+            const QString group = field.value("group").toString();
+            auto *form = forms.value(group, nullptr);
+            if (!form) continue;
+            auto *editor = new QLineEdit(field.value("value").toString(), &dialog);
+            form->addRow(field.value("label").toString(), editor);
+            edits.append(qMakePair(field, editor));
+        }
+        layout->addWidget(tabs);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-        layout->addRow(buttons);
+        layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        dialog.resize(480, 150);
+        dialog.resize(760, 620);
         if (dialog.exec() != QDialog::Accepted) return;
-        const QByteArray title_utf8 = title->text().toUtf8();
-        const QByteArray language_utf8 = language->text().toUtf8();
-        char *updated = fb2_rust_set_metadata(source.constData(), title_utf8.constData(), language_utf8.constData(), nullptr, nullptr);
-        if (!updated) { QMessageBox::warning(this, QStringLiteral("Данные книги"), QStringLiteral("Не удалось обновить метаданные FB2.")); return; }
-        xml_ = QString::fromUtf8(updated);
-        fb2_rust_string_free(updated);
+        QString candidate = xml_;
+        for (const auto &edit : edits) {
+            const auto field = edit.first;
+            const QString value = edit.second->text();
+            if (value == field.value("value").toString()) continue;
+            const QByteArray current_xml = candidate.toUtf8();
+            const QByteArray group = field.value("group").toString().toUtf8();
+            const QByteArray tag = field.value("tag").toString().toUtf8();
+            const QByteArray value_utf8 = value.toUtf8();
+            char *updated = fb2_rust_set_metadata_field(current_xml.constData(), group.constData(), tag.constData(),
+                static_cast<size_t>(field.value("index").toInt()), value_utf8.constData());
+            if (!updated) { QMessageBox::warning(this, QStringLiteral("Данные книги"), QStringLiteral("Не удалось изменить поле «%1». Остальные изменения не применены.").arg(field.value("label").toString())); return; }
+            candidate = QString::fromUtf8(updated);
+            fb2_rust_string_free(updated);
+        }
+        if (candidate == xml_) return;
+        xml_ = candidate;
         dirty_ = true;
         updateBookInfo();
     }

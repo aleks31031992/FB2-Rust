@@ -710,7 +710,70 @@ pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut
         };
         let annotation = text_of("annotation");
         let history = text_of("history");
-        CString::new(serde_json::json!({"title":title,"language":language,"authors":authors,"genres":genres,"annotation":annotation,"history":history}).to_string()).ok().map(CString::into_raw)
+        let labels = [
+            ("genre", "Жанр"), ("first-name", "Имя"), ("middle-name", "Отчество"),
+            ("last-name", "Фамилия"), ("nickname", "Псевдоним"), ("home-page", "Сайт"),
+            ("email", "Почта"), ("book-title", "Название"), ("keywords", "Ключевые слова"),
+            ("date", "Дата"), ("lang", "Язык"), ("src-lang", "Язык оригинала"),
+            ("program-used", "Программа"), ("src-url", "Источник"), ("src-ocr", "Распознавание"),
+            ("id", "ID"), ("version", "Версия"), ("publisher", "Издатель"),
+            ("book-name", "Название издания"), ("city", "Город"), ("year", "Год"), ("isbn", "ISBN"),
+        ];
+        let mut fields = Vec::new();
+        for group in ["title-info", "src-title-info", "document-info", "publish-info"] {
+            if let Some(parent) = doc.descendants().find(|n| n.has_tag_name((NS, group))) {
+                let mut counts = std::collections::HashMap::<String, usize>::new();
+                for node in parent.descendants().filter(|n| n.is_element()) {
+                    let tag = node.tag_name().name();
+                    if node.children().any(|child| child.is_element()) { continue; }
+                    let index = counts.entry(tag.to_owned()).or_default();
+                    let occurrence = *index;
+                    *index += 1;
+                    let label = labels.iter().find(|(name, _)| *name == tag).map(|(_, label)| *label);
+                    let Some(label) = label else { continue; };
+                    fields.push(serde_json::json!({"group":group,"tag":tag,"label":label,"index":occurrence,"value":node.text().unwrap_or("")}));
+                }
+            }
+        }
+        CString::new(serde_json::json!({"title":title,"language":language,"authors":authors,"genres":genres,"annotation":annotation,"history":history,"fields":fields}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_set_metadata_field(
+    xml: *const std::ffi::c_char,
+    group: *const std::ffi::c_char,
+    tag: *const std::ffi::c_char,
+    index: usize,
+    value: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || group.is_null() || tag.is_null() || value.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let group = CStr::from_ptr(group).to_str().ok()?;
+        let tag = CStr::from_ptr(tag).to_str().ok()?;
+        let value = CStr::from_ptr(value).to_str().ok()?;
+        let doc = roxmltree::Document::parse(&source).ok()?;
+        let parent = doc.descendants().find(|n| n.has_tag_name((NS, group)))?;
+        let node = parent.descendants().filter(|n| n.is_element() && n.tag_name().name() == tag
+            && !n.children().any(|child| child.is_element())).nth(index)?;
+        let range = node.range();
+        let raw = source[range.clone()].to_owned();
+        let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let (replace_range, replacement) = if raw.trim_end().ends_with("/>") {
+            let qname = raw[1..].split(|c: char| c.is_whitespace() || matches!(c, '/' | '>')).next()?;
+            let slash = raw.rfind('/')?;
+            (range, format!("{}>{escaped}</{qname}>", &raw[..slash].trim_end()))
+        } else {
+            let start = range.start + raw.find('>')? + 1;
+            let end = range.start + raw.rfind("</")?;
+            (start..end, escaped)
+        };
+        drop(doc);
+        source.replace_range(replace_range, &replacement);
+        CString::new(source).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
