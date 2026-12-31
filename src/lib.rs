@@ -555,6 +555,57 @@ pub unsafe extern "C" fn fb2_rust_image_data(xml: *const std::ffi::c_char, refer
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_image_list(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        let files = root.children().filter(|n| n.has_tag_name("binary"))
+            .filter_map(|n| Some(serde_json::json!({"id":n.attribute("id")?,"content_type":n.attribute("content-type").unwrap_or("не указан")})))
+            .collect::<Vec<_>>();
+        CString::new(serde_json::to_string(&files).ok()?).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_set_image(xml: *const std::ffi::c_char, block_index: usize, id: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || id.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let id = CStr::from_ptr(id).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        if block.kind != "Рисунок" || id.trim().is_empty() { return None; }
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.has_tag_name((NS, "image")) && n.range() == block.range)?;
+        let escaped = id.replace('&', "&amp;").replace('"', "&quot;");
+        let mut output = source.to_owned();
+        if let Some(attr) = node.attribute_node(("http://www.w3.org/1999/xlink", "href")).or_else(|| node.attribute_node("href")) {
+            output.replace_range(attr.range_value(), &format!("#{escaped}"));
+        } else {
+            let root = doc.root_element();
+            let prefix = if source.contains("xmlns:xlink=") { "xlink" } else { "l" };
+            let raw = &source[node.range()];
+            let mut insertion = node.range().start + raw.find('>')?;
+            if raw[..raw.find('>')?].ends_with('/') { insertion -= 1; }
+            output.insert_str(insertion, &format!(" {prefix}:href=\"#{escaped}\""));
+            if !source.contains(&format!("xmlns:{prefix}=")) {
+                let raw_root = &source[root.range()];
+                let root_end = root.range().start + raw_root.find('>')?;
+                output.insert_str(root_end, &format!(" xmlns:{prefix}=\"http://www.w3.org/1999/xlink\""));
+            }
+        }
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

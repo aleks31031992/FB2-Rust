@@ -48,6 +48,8 @@ extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
+extern "C" char *fb2_rust_image_list(const char *xml);
+extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
@@ -129,6 +131,7 @@ public:
         addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
         QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
+        add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
@@ -430,6 +433,41 @@ private:
         fb2_rust_string_free(updated);
         dirty_ = true;
         updateBookInfo();
+    }
+    void chooseImageAttachment() {
+        const int block = editor_->textCursor().blockNumber();
+        if (block < 0 || block >= block_info_data_.size()
+            || block_info_data_.at(block).toObject().value("kind").toString() != QStringLiteral("Рисунок")) {
+            statusBar()->showMessage(QStringLiteral("Поставьте курсор на строку рисунка"), 3000);
+            return;
+        }
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_image_list(source.constData());
+        if (!raw) return;
+        const auto files = QJsonDocument::fromJson(QByteArray(raw)).array();
+        fb2_rust_string_free(raw);
+        QStringList labels;
+        QStringList ids;
+        for (const auto &value : files) {
+            const auto file = value.toObject();
+            const QString id = file.value("id").toString();
+            ids << id;
+            labels << QStringLiteral("%1 (%2)").arg(id, file.value("content_type").toString());
+        }
+        if (labels.isEmpty()) { statusBar()->showMessage(QStringLiteral("В файле нет встроенных изображений"), 3500); return; }
+        bool ok = false;
+        const QString choice = QInputDialog::getItem(this, QStringLiteral("Выбрать рисунок"), QStringLiteral("Вложение:"), labels, 0, false, &ok);
+        if (!ok) return;
+        const int selected = labels.indexOf(choice);
+        if (selected < 0) return;
+        const QByteArray id = ids.at(selected).toUtf8();
+        char *updated = fb2_rust_set_image(source.constData(), static_cast<size_t>(block), id.constData());
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Рисунок"), QStringLiteral("Не удалось назначить вложение.")); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Вложение назначено · сохраните книгу"), 3500);
     }
     void rebuildTree() {
         tree_->clear();
