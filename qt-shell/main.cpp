@@ -13,6 +13,10 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QColor>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
+#include <QFont>
 #include <QPushButton>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -33,6 +37,7 @@
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
+extern "C" char *fb2_rust_block_info(const char *xml);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
@@ -118,10 +123,12 @@ public:
         statusBar()->showMessage(QStringLiteral("Готово"));
         connect(editor_, &QTextEdit::cursorPositionChanged, this, [this] {
             const auto cursor = editor_->textCursor();
+            const auto info = cursor.blockNumber() < block_info_data_.size() ? block_info_data_.at(cursor.blockNumber()).toObject() : QJsonObject();
             statusBar()->showMessage(QStringLiteral("Блок %1 · позиция %2")
                 .arg(cursor.blockNumber() + 1).arg(cursor.positionInBlock() + 1));
-            block_info_->setText(QStringLiteral("Блок %1\nСимволов: %2\n\n%3")
-                .arg(cursor.blockNumber() + 1).arg(cursor.block().text().size()).arg(cursor.block().text().left(300)));
+            block_info_->setText(QStringLiteral("Тип: %1\nУровень: %2\nСимволов: %3\n\n%4")
+                .arg(info.value("kind").toString(QStringLiteral("Текст")))
+                .arg(info.value("depth").toInt()).arg(cursor.block().text().size()).arg(cursor.block().text().left(300)));
         });
     }
 
@@ -200,6 +207,7 @@ private:
         fb2_rust_string_free(updated);
         dirty_ = true;
         rebuildTree();
+        refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Создана новая секция · сохраните книгу"), 3500);
     }
 
@@ -215,6 +223,7 @@ private:
         editor_->setPlainText(QString::fromUtf8(rendered));
         fb2_rust_string_free(rendered);
         rebuildTree();
+        refreshBlockInfo();
         updateBookInfo();
         path_ = path;
         dirty_ = false;
@@ -237,7 +246,7 @@ private:
         file.write(updated);
         fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
-        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); updateBookInfo(); }
+        else { xml_ = updated_xml; dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); }
     }
     void findText() {
         bool ok = false;
@@ -357,6 +366,40 @@ private:
         }
     }
 
+    void refreshBlockInfo() {
+        const QByteArray source = xml_.toUtf8();
+        char *raw = fb2_rust_block_info(source.constData());
+        block_info_data_ = raw ? QJsonDocument::fromJson(QByteArray(raw)).array() : QJsonArray();
+        if (raw) fb2_rust_string_free(raw);
+        QTextBlock block = editor_->document()->begin();
+        int index = 0;
+        while (block.isValid() && index < block_info_data_.size()) {
+            const auto info = block_info_data_.at(index).toObject();
+            const QString kind = info.value("kind").toString();
+            QTextBlockFormat block_format = block.blockFormat();
+            block_format.setLeftMargin(info.value("depth").toInt() * 18.0);
+            block_format.setTopMargin(info.value("heading").toBool() ? 9.0 : 2.0);
+            QTextCursor block_cursor(block);
+            block_cursor.setBlockFormat(block_format);
+            QTextCharFormat character_format;
+            if (info.value("heading").toBool()) {
+                character_format.setFontWeight(QFont::Bold);
+                character_format.setFontPointSize(kind == QStringLiteral("Заголовок") ? 15 : 13);
+                character_format.setForeground(QColor(QStringLiteral("#23466d")));
+            } else if (kind == QStringLiteral("Цитата") || kind == QStringLiteral("Эпиграф")) {
+                character_format.setForeground(QColor(QStringLiteral("#526b47")));
+            } else if (kind == QStringLiteral("Подзаголовок")) {
+                character_format.setForeground(QColor(QStringLiteral("#76519a")));
+            } else if (kind == QStringLiteral("Таблица")) {
+                character_format.setForeground(QColor(QStringLiteral("#875f31")));
+            }
+            block_cursor.select(QTextCursor::BlockUnderCursor);
+            block_cursor.mergeCharFormat(character_format);
+            block = block.next();
+            ++index;
+        }
+    }
+
     QTreeWidget *tree_ = nullptr;
     QTextEdit *editor_ = nullptr;
     QString path_;
@@ -364,6 +407,7 @@ private:
     QString lastFind_;
     QLabel *block_info_ = nullptr;
     QLabel *book_info_ = nullptr;
+    QJsonArray block_info_data_;
     bool dirty_ = false;
 };
 
