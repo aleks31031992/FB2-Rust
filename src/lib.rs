@@ -3,7 +3,7 @@ use eframe::egui::TextBuffer;
 use roxmltree::Node;
 use std::ops::Range;
 const NS: &str = "http://www.gribuser.ru/xml/fictionbook/2.0";
-pub const STYLES: [&str; 6] = ["strong", "emphasis", "strikethrough", "sup", "sub", "code"];
+pub const STYLES: [&str; 7] = ["strong", "emphasis", "underline", "strikethrough", "sup", "sub", "code"];
 
 #[derive(Clone, Default, Debug)]
 pub struct Mark {
@@ -845,7 +845,7 @@ pub unsafe extern "C" fn fb2_rust_format(
     let result = std::panic::catch_unwind(|| {
         let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
         let tag = CStr::from_ptr(tag).to_str().ok()?;
-        if !matches!(tag, "strong" | "emphasis" | "underline" | "strikethrough" | "sub" | "sup") { return None; }
+        if !matches!(tag, "strong" | "emphasis" | "underline" | "strikethrough" | "sub" | "sup" | "code" | "clear") { return None; }
         let mut blocks = parse(&source).ok()?;
         let block = blocks.get_mut(index)?;
         if block.table.is_some() || start >= end || end > block.rich.text.len() { return None; }
