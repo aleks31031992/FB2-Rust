@@ -654,6 +654,37 @@ pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, ind
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, block_index: usize, inward: bool) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let section_id = *blocks.get(block_index)?.sections.last()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let section = doc.descendants().find(|n| n.has_tag_name((NS, "section")) && n.id().get() == section_id)?;
+        let range = section.range();
+        let moving = source[range.clone()].to_owned();
+        let (mut output, at) = if inward {
+            let target = section.prev_siblings().find(|n| n.has_tag_name((NS, "section")))?;
+            let raw = &source[target.range()];
+            let at = target.range().start + raw.rfind("</")?;
+            (source.to_owned(), at)
+        } else {
+            let parent = section.parent_element()?;
+            if !parent.has_tag_name((NS, "section")) { return None; }
+            let at = parent.range().end.checked_sub(range.len())?;
+            (source.to_owned(), at)
+        };
+        output.replace_range(range, "");
+        output.insert_str(at, &moving);
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }

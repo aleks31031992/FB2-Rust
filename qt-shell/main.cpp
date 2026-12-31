@@ -32,9 +32,11 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSplitter>
+#include <QWidget>
 #include <QTextEdit>
 #include <QTextBlock>
 #include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
@@ -43,6 +45,7 @@ extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language, const char *annotation, const char *history);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
+extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -55,8 +58,20 @@ public:
         editor_ = new QTextEdit;
         editor_->setAcceptRichText(false);
 
+        auto *tree_panel = new QWidget;
+        auto *tree_layout = new QVBoxLayout(tree_panel);
+        tree_layout->setContentsMargins(0, 0, 0, 0);
+        auto *tree_buttons = new QHBoxLayout;
+        auto *outdent_button = new QPushButton(QStringLiteral("Влево"), tree_panel);
+        auto *indent_button = new QPushButton(QStringLiteral("Вправо"), tree_panel);
+        tree_buttons->addWidget(outdent_button);
+        tree_buttons->addWidget(indent_button);
+        tree_layout->addLayout(tree_buttons);
+        tree_layout->addWidget(tree_);
+        connect(outdent_button, &QPushButton::clicked, this, [this] { moveSection(false); });
+        connect(indent_button, &QPushButton::clicked, this, [this] { moveSection(true); });
         auto *splitter = new QSplitter;
-        splitter->addWidget(tree_);
+        splitter->addWidget(tree_panel);
         splitter->addWidget(editor_);
         splitter->setStretchFactor(1, 1);
         setCentralWidget(splitter);
@@ -214,8 +229,32 @@ private:
         fb2_rust_string_free(updated);
         dirty_ = true;
         rebuildTree();
+        selectTreeBlock(block.blockNumber());
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Создана новая секция · сохраните книгу"), 3500);
+    }
+
+    void moveSection(bool inward) {
+        if (dirty_) {
+            statusBar()->showMessage(QStringLiteral("Сохраните изменения перед перемещением секции"), 3500);
+            return;
+        }
+        auto *item = tree_->currentItem();
+        if (!item) { statusBar()->showMessage(QStringLiteral("Выберите секцию в дереве"), 3000); return; }
+        const int block = item->data(0, Qt::UserRole).toInt();
+        const QByteArray source = xml_.toUtf8();
+        char *updated = fb2_rust_move_section(source.constData(), static_cast<size_t>(block), inward);
+        if (!updated) {
+            statusBar()->showMessage(inward ? QStringLiteral("Секцию нельзя вложить в предыдущую") : QStringLiteral("Секция уже на верхнем доступном уровне"), 3500);
+            return;
+        }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        rebuildTree();
+        selectTreeBlock(block);
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Вложенность секции изменена · сохраните книгу"), 3500);
     }
 
     void open() {
@@ -393,6 +432,15 @@ private:
             if (levels.size() < depth) levels.resize(depth);
             levels[depth - 1] = item;
             for (int i = depth; i < levels.size(); ++i) levels[i] = nullptr;
+        }
+    }
+
+    void selectTreeBlock(int block) {
+        for (QTreeWidgetItemIterator it(tree_); *it; ++it) {
+            if ((*it)->data(0, Qt::UserRole).toInt() == block) {
+                tree_->setCurrentItem(*it);
+                return;
+            }
         }
     }
 
