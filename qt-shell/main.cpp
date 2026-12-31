@@ -88,6 +88,8 @@ extern "C" char *fb2_rust_link_data(const char *xml, size_t index, size_t start,
 extern "C" char *fb2_rust_link_target(const char *xml, size_t index, size_t start, size_t end);
 extern "C" char *fb2_rust_run_script(const char *xml, const char *path);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
+extern "C" char *fb2_rust_transform_block(const char *xml, size_t index, const char *command);
+extern "C" char *fb2_rust_insert_epigraph(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
@@ -277,6 +279,12 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
+        add(insert_menu, QStringLiteral("Эпиграф"), QKeySequence(Qt::CTRL | Qt::Key_N), &MainWindow::makeEpigraph);
+        add(insert_menu, QStringLiteral("Преобразовать абзац в эпиграф"), QKeySequence(), &MainWindow::convertEpigraph);
+        add(insert_menu, QStringLiteral("Цитата"), QKeySequence(Qt::ALT | Qt::Key_C), &MainWindow::makeQuote);
+        add(insert_menu, QStringLiteral("Подзаголовок"), QKeySequence(Qt::ALT | Qt::Key_S), &MainWindow::makeSubtitle);
+        add(insert_menu, QStringLiteral("Автор"), QKeySequence(Qt::ALT | Qt::Key_A), &MainWindow::makeAuthor);
+        add(insert_menu, QStringLiteral("Обычный абзац"), QKeySequence(Qt::ALT | Qt::Key_N), &MainWindow::makeParagraph);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
         block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
@@ -552,6 +560,48 @@ private:
         selectTreeBlock(block.blockNumber());
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Создана новая секция · сохраните книгу"), 3500);
+    }
+
+    void makeEpigraph() {
+        if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для добавления эпиграфа"), 3500); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Эпиграф"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+        char *updated = fb2_rust_insert_epigraph(synced, static_cast<size_t>(index));
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("В этом месте нельзя добавить эпиграф"), 3500); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        rebuildTree();
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Эпиграф добавлен · сохраните книгу"), 3500);
+    }
+    void convertEpigraph() { transformCurrentBlock("Эпиграф"); }
+    void makeQuote() { transformCurrentBlock("Цитата"); }
+    void makeSubtitle() { transformCurrentBlock("Подзаголовок"); }
+    void makeAuthor() { transformCurrentBlock("Автор"); }
+    void makeParagraph() { transformCurrentBlock("Текст"); }
+
+    void transformCurrentBlock(const char *command) {
+        if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для изменения типа абзаца"), 3500); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray current_text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), current_text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Тип абзаца"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+        const QByteArray cmd = QByteArray(command);
+        char *updated = fb2_rust_transform_block(synced, static_cast<size_t>(index), cmd.constData());
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Этот блок нельзя преобразовать в выбранный тип"), 3500); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        rebuildTree();
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Тип абзаца изменён · сохраните книгу"), 3500);
     }
 
     void moveSection(bool inward) {

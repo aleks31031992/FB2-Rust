@@ -994,13 +994,82 @@ pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, ind
     if xml.is_null() { return std::ptr::null_mut(); }
     let result = std::panic::catch_unwind(|| {
         let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
-        let mut blocks = parse(&source).ok()?;
+        let blocks = parse(&source).ok()?;
         let block = blocks.get(index)?;
         if block.heading || block.table.is_some() || block.parent != "section" || block.rich.text.trim().is_empty()
             || !block.rich.close.ends_with("</p>") { return None; }
         let wrapped = format!("<section><title>{}</title></section>", &source[block.range.clone()]);
         source.replace_range(block.range.clone(), &wrapped);
         CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_transform_block(
+    xml: *const std::ffi::c_char,
+    index: usize,
+    command: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || command.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let command = CStr::from_ptr(command).to_str().ok()?;
+        let mut blocks = parse(&source).ok()?;
+        let block = blocks.get_mut(index)?;
+        if block.table.is_some() || block.kind == "Рисунок" || block.kind == "Интервал" { return None; }
+        let mut rich = block.rich.clone();
+        let prefix = rich.prefix.clone();
+        let wrapper = match command {
+            "Текст" if block.parent != "title" => { rich.rename("p"); None }
+            "Подзаголовок" if block.parent == "section" => { rich.rename("subtitle"); None }
+            "Автор" if matches!(block.parent.as_str(), "cite" | "epigraph" | "poem") => { rich.rename("text-author"); None }
+            "Цитата" if matches!(block.parent.as_str(), "section" | "annotation") => {
+                rich.rename("p"); Some("cite")
+            }
+            "Эпиграф" if matches!(block.parent.as_str(), "section" | "annotation") => {
+                rich.rename("p"); Some("epigraph")
+            }
+            _ => return None,
+        };
+        let replacement = if let Some(name) = wrapper {
+            format!("<{prefix}{name}>{}</{prefix}{name}>", rich.xml())
+        } else {
+            rich.xml()
+        };
+        source.replace_range(block.range.clone(), &replacement);
+        parse(&source).ok()?;
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_epigraph(xml: *const std::ffi::c_char, index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|node| node.is_element() && node.range() == block.range)?;
+        let parent = node.ancestors().find(|node| matches!(node.tag_name().name(), "section" | "body" | "poem"))?;
+        let parent_name = parent.tag_name().name();
+        let at = parent.children().filter(|node| node.is_element()).find(|node| {
+            let name = node.tag_name().name();
+            !(matches!(name, "title" | "epigraph") || parent_name == "body" && name == "image")
+        }).map(|node| node.range().start).or_else(|| {
+            let raw = &source[parent.range()];
+            Some(parent.range().start + raw.rfind("</")?)
+        })?;
+        let prefix = parent.lookup_prefix(NS).map_or(String::new(), |prefix| format!("{prefix}:"));
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("<{prefix}epigraph><{prefix}p/></{prefix}epigraph>\n"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
