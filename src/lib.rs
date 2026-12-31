@@ -581,6 +581,23 @@ pub unsafe extern "C" fn fb2_rust_format(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let mut blocks = parse(&source).ok()?;
+        let block = blocks.get(index)?;
+        if block.heading || block.table.is_some() || block.parent != "section" || block.rich.text.trim().is_empty()
+            || !block.rich.close.ends_with("</p>") { return None; }
+        let wrapped = format!("<section><title>{}</title></section>", &source[block.range.clone()]);
+        source.replace_range(block.range.clone(), &wrapped);
+        CString::new(source).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || text.is_null() { return std::ptr::null_mut(); }

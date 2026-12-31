@@ -36,6 +36,7 @@ extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_metadata(const char *xml);
 extern "C" char *fb2_rust_set_metadata(const char *xml, const char *title, const char *language);
 extern "C" char *fb2_rust_format(const char *xml, size_t index, size_t start, size_t end, const char *tag);
+extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -99,6 +100,8 @@ public:
         addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
         QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
+        QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
+        add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
         block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
@@ -173,6 +176,31 @@ private:
         fb2_rust_string_free(formatted);
         dirty_ = true;
         statusBar()->showMessage(QStringLiteral("Форматирование применено · не забудьте сохранить"), 3500);
+    }
+
+    void makeSection() {
+        const auto cursor = editor_->textCursor();
+        const auto block = cursor.block();
+        if (block.text().trimmed().isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Поставьте курсор в непустой абзац"), 3000);
+            return;
+        }
+        if (cursor.hasSelection() && (cursor.selectionStart() > block.position()
+            || cursor.selectionEnd() < block.position() + block.length() - 1)) {
+            statusBar()->showMessage(QStringLiteral("Для новой секции выделите весь абзац"), 3500);
+            return;
+        }
+        const QByteArray source = xml_.toUtf8();
+        char *updated = fb2_rust_make_section(source.constData(), static_cast<size_t>(block.blockNumber()));
+        if (!updated) {
+            statusBar()->showMessage(QStringLiteral("Этот блок нельзя преобразовать в секцию"), 3500);
+            return;
+        }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        rebuildTree();
+        statusBar()->showMessage(QStringLiteral("Создана новая секция · сохраните книгу"), 3500);
     }
 
     void open() {
