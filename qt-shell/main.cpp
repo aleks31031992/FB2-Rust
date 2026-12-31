@@ -19,6 +19,7 @@
 #include <QDesktopServices>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QComboBox>
 #include <QCheckBox>
 #include <QMimeDatabase>
 #include <QStringList>
@@ -277,6 +278,8 @@ public:
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
         script_folders_ = settings.value(QStringLiteral("scriptFolders")).toStringList();
+        find_history_ = settings.value(QStringLiteral("findHistory")).toStringList();
+        replace_history_ = settings.value(QStringLiteral("replaceHistory")).toStringList();
         script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
@@ -792,56 +795,155 @@ private:
         }
     }
     void findText() {
-        bool ok = false;
-        const QString selected = editor_->textCursor().hasSelection() ? editor_->textCursor().selectedText() : lastFind_;
-        const QString needle = QInputDialog::getText(this, QStringLiteral("Найти"), QStringLiteral("Текст:"), QLineEdit::Normal, selected, &ok);
-        if (!ok || needle.isEmpty()) return;
-        lastFind_ = needle;
-        if (!editor_->find(needle)) { editor_->moveCursor(QTextCursor::Start); editor_->find(needle); }
+        searchDialog(false);
     }
     void replaceText() {
+        searchDialog(true);
+    }
+    QRegularExpression searchPattern(const QString &query, bool regex, bool case_sensitive, bool whole_word, QString *error) const {
+        if (query.isEmpty()) { *error = QStringLiteral("Введите текст для поиска"); return {}; }
+        QString pattern = regex ? query : QRegularExpression::escape(query);
+        if (whole_word) pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
+        QRegularExpression::PatternOptions options = QRegularExpression::UseUnicodePropertiesOption;
+        if (!case_sensitive) options |= QRegularExpression::CaseInsensitiveOption;
+        QRegularExpression result(pattern, options);
+        if (!result.isValid()) *error = result.errorString();
+        return result;
+    }
+    QString expandReplacement(const QString &replacement, const QRegularExpressionMatch &match) const {
+        QString output;
+        for (int i = 0; i < replacement.size(); ++i) {
+            const QChar ch = replacement.at(i);
+            if ((ch == QLatin1Char('\\') || ch == QLatin1Char('$')) && i + 1 < replacement.size()) {
+                const QChar next = replacement.at(i + 1);
+                if (next.isDigit()) {
+                    int end = i + 1;
+                    while (end + 1 < replacement.size() && replacement.at(end + 1).isDigit()) ++end;
+                    bool ok = false;
+                    const int group = replacement.mid(i + 1, end - i).toInt(&ok);
+                    if (ok) { output += match.captured(group); i = end; continue; }
+                }
+                if (ch == QLatin1Char('\\') && next == QLatin1Char('\\')) { output += QLatin1Char('\\'); ++i; continue; }
+            }
+            output += ch;
+        }
+        return output;
+    }
+    void rememberSearch(QStringList *history, const QString &value) {
+        if (value.isEmpty()) return;
+        history->removeAll(value);
+        history->prepend(value);
+        while (history->size() > 50) history->removeLast();
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        settings.setValue(history == &find_history_ ? QStringLiteral("findHistory") : QStringLiteral("replaceHistory"), *history);
+    }
+    bool findMatch(QComboBox *needle, QCheckBox *regex, QCheckBox *case_sensitive, QCheckBox *whole_word, bool backward) {
+        const QString query = needle->currentText();
+        QString error;
+        const auto pattern = searchPattern(query, regex->isChecked(), case_sensitive->isChecked(), whole_word->isChecked(), &error);
+        if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return false; }
+        rememberSearch(&find_history_, query);
+        lastFind_ = query;
+        QTextDocument::FindFlags flags;
+        if (backward) flags |= QTextDocument::FindBackward;
+        QTextCursor found = editor_->document()->find(pattern, editor_->textCursor(), flags);
+        if (found.isNull()) {
+            QTextCursor edge(editor_->document());
+            edge.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+            found = editor_->document()->find(pattern, edge, flags);
+        }
+        if (found.isNull()) { statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 3000); return false; }
+        editor_->setTextCursor(found);
+        editor_->setFocus();
+        return true;
+    }
+    void searchDialog(bool with_replace) {
         QDialog dialog(this);
-        dialog.setWindowTitle(QStringLiteral("Поиск и замена"));
+        dialog.setWindowTitle(with_replace ? QStringLiteral("Поиск и замена") : QStringLiteral("Найти"));
         auto *layout = new QVBoxLayout(&dialog);
         auto *form = new QFormLayout;
         const QString selected = editor_->textCursor().hasSelection() ? editor_->textCursor().selectedText() : lastFind_;
-        auto *needle = new QLineEdit(selected, &dialog);
-        auto *replacement = new QLineEdit(&dialog);
-        form->addRow(QStringLiteral("Найти:"), needle);
-        form->addRow(QStringLiteral("Заменить на:"), replacement);
+        auto *needle = new QComboBox(&dialog);
+        needle->setEditable(true);
+        needle->setInsertPolicy(QComboBox::NoInsert);
+        needle->addItems(find_history_);
+        needle->setEditText(selected);
+        QComboBox *replacement = nullptr;
+        if (with_replace) {
+            replacement = new QComboBox(&dialog);
+            replacement->setEditable(true);
+            replacement->setInsertPolicy(QComboBox::NoInsert);
+            replacement->addItems(replace_history_);
+            form->addRow(QStringLiteral("Заменить на:"), replacement);
+        }
+        form->insertRow(0, QStringLiteral("Найти:"), needle);
         layout->addLayout(form);
+        auto *options = new QHBoxLayout;
+        auto *regex = new QCheckBox(QStringLiteral("Регулярное выражение"), &dialog);
+        auto *case_sensitive = new QCheckBox(QStringLiteral("Учитывать регистр"), &dialog);
+        auto *whole_word = new QCheckBox(QStringLiteral("Целое слово"), &dialog);
+        options->addWidget(regex); options->addWidget(case_sensitive); options->addWidget(whole_word);
+        layout->addLayout(options);
         auto *buttons = new QHBoxLayout;
         auto *next = new QPushButton(QStringLiteral("Найти далее"), &dialog);
-        auto *replace = new QPushButton(QStringLiteral("Заменить"), &dialog);
-        auto *all = new QPushButton(QStringLiteral("Заменить всё"), &dialog);
+        auto *previous = new QPushButton(QStringLiteral("Найти назад"), &dialog);
+        QPushButton *replace = nullptr;
+        QPushButton *all = nullptr;
+        if (with_replace) { replace = new QPushButton(QStringLiteral("Заменить"), &dialog); all = new QPushButton(QStringLiteral("Заменить всё"), &dialog); }
         auto *close = new QPushButton(QStringLiteral("Закрыть"), &dialog);
-        buttons->addWidget(next); buttons->addWidget(replace); buttons->addWidget(all); buttons->addWidget(close);
+        buttons->addWidget(next); buttons->addWidget(previous);
+        if (replace) buttons->addWidget(replace);
+        if (all) buttons->addWidget(all);
+        buttons->addWidget(close);
         layout->addLayout(buttons);
-        connect(next, &QPushButton::clicked, &dialog, [this, needle] {
-            lastFind_ = needle->text();
-            if (needle->text().isEmpty() || (!editor_->find(needle->text()) && (editor_->moveCursor(QTextCursor::Start), !editor_->find(needle->text()))))
-                statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 2500);
+        connect(next, &QPushButton::clicked, &dialog, [this, needle, regex, case_sensitive, whole_word] {
+            findMatch(needle, regex, case_sensitive, whole_word, false);
         });
-        connect(replace, &QPushButton::clicked, &dialog, [this, needle, replacement] {
-            if (needle->text().isEmpty()) return;
-            lastFind_ = needle->text();
-            if (editor_->textCursor().hasSelection() && editor_->textCursor().selectedText().compare(needle->text(), Qt::CaseInsensitive) == 0)
-                editor_->textCursor().insertText(replacement->text());
-            if (!editor_->find(needle->text()) && (editor_->moveCursor(QTextCursor::Start), !editor_->find(needle->text())))
-                statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 2500);
+        connect(previous, &QPushButton::clicked, &dialog, [this, needle, regex, case_sensitive, whole_word] {
+            findMatch(needle, regex, case_sensitive, whole_word, true);
         });
-        connect(all, &QPushButton::clicked, &dialog, [this, needle, replacement] {
-            if (needle->text().isEmpty()) return;
-            lastFind_ = needle->text();
-            QTextCursor cursor = editor_->textCursor();
-            cursor.beginEditBlock(); cursor.movePosition(QTextCursor::Start);
+        if (replace) connect(replace, &QPushButton::clicked, &dialog, [this, needle, replacement, regex, case_sensitive, whole_word] {
+            if (!editor_->textCursor().hasSelection() && !findMatch(needle, regex, case_sensitive, whole_word, false)) return;
+            QString error;
+            const auto pattern = searchPattern(needle->currentText(), regex->isChecked(), case_sensitive->isChecked(), whole_word->isChecked(), &error);
+            if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
+            const QString selected_text = editor_->textCursor().selectedText();
+            const auto match = pattern.match(selected_text);
+            if (!match.hasMatch() || match.capturedStart() != 0 || match.capturedLength() != selected_text.size()) {
+                findMatch(needle, regex, case_sensitive, whole_word, false); return;
+            }
+            rememberSearch(&find_history_, needle->currentText());
+            rememberSearch(&replace_history_, replacement->currentText());
+            editor_->textCursor().insertText(expandReplacement(replacement->currentText(), match));
+            findMatch(needle, regex, case_sensitive, whole_word, false);
+        });
+        if (all) connect(all, &QPushButton::clicked, &dialog, [this, needle, replacement, regex, case_sensitive, whole_word] {
+            QString error;
+            const auto pattern = searchPattern(needle->currentText(), regex->isChecked(), case_sensitive->isChecked(), whole_word->isChecked(), &error);
+            if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
+            rememberSearch(&find_history_, needle->currentText());
+            rememberSearch(&replace_history_, replacement->currentText());
+            QTextCursor cursor(editor_->document());
+            cursor.movePosition(QTextCursor::Start);
+            cursor.beginEditBlock();
             int count = 0;
-            while (editor_->find(needle->text())) { editor_->textCursor().insertText(replacement->text()); ++count; }
+            while (true) {
+                QTextCursor found = editor_->document()->find(pattern, cursor);
+                if (found.isNull()) break;
+                const auto match = pattern.match(found.selectedText());
+                if (!match.hasMatch()) break;
+                found.insertText(expandReplacement(replacement->currentText(), match));
+                cursor = found;
+                if (match.capturedLength() == 0) {
+                    if (!cursor.movePosition(QTextCursor::NextCharacter)) break;
+                }
+                ++count;
+            }
             cursor.endEditBlock();
             statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
         });
         connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
-        dialog.resize(640, 150);
+        dialog.resize(with_replace ? 760 : 620, 190);
         dialog.exec();
     }
     void updateBookInfo() {
@@ -1317,6 +1419,8 @@ private:
     QString path_;
     QString xml_;
     QString lastFind_;
+    QStringList find_history_;
+    QStringList replace_history_;
     QLabel *block_info_ = nullptr;
     QLabel *book_info_ = nullptr;
     QJsonArray block_info_data_;
