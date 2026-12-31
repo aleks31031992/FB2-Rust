@@ -1284,6 +1284,57 @@ pub unsafe extern "C" fn fb2_rust_merge_container(xml: *const std::ffi::c_char, 
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
 
+fn list_marker_range(text: &str) -> Option<std::ops::Range<usize>> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let captures = RE.get_or_init(|| regex::Regex::new(r"^\s*(?:([•●○▪■□◦‣►◆◇✓])\s*|([-–—]|\d+(?:\.\d+)*[.)]|\(\d+\)|[IVXLCDM]+[.)]|\([IVXLCDM]+\)|[A-Za-zА-Яа-яЁё][.)]|\([A-Za-zА-Яа-яЁё]\))\s+)\S").unwrap()).captures(text)?;
+    captures.get(1).or_else(|| captures.get(2)).map(|m| m.range())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_marker_count(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let items = blocks.iter().enumerate().filter(|(_, b)| b.kind == "Текст"
+            && matches!(b.parent.as_str(), "section" | "body") && b.rich.id_value().is_none())
+            .filter_map(|(index, b)| list_marker_range(&b.rich.text).map(|range|
+                serde_json::json!({"index":index,"marker":&b.rich.text[range],"text":b.rich.text.chars().take(180).collect::<String>()})))
+            .collect::<Vec<_>>();
+        CString::new(serde_json::json!({"count":items.len(),"items":items}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_replace_markers(xml: *const std::ffi::c_char, replacement: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || replacement.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let replacement = CStr::from_ptr(replacement).to_str().ok()?;
+        if replacement.chars().count() != 1 || replacement.chars().any(char::is_whitespace) { return None; }
+        let blocks = parse(&source).ok()?;
+        let mut changed = 0usize;
+        for block in blocks.iter().rev().filter(|b| b.kind == "Текст"
+            && matches!(b.parent.as_str(), "section" | "body") && b.rich.id_value().is_none()) {
+            let Some(range) = list_marker_range(&block.rich.text) else { continue; };
+            let mut rich = block.rich.clone();
+            let start = rich.text[..range.start].chars().count();
+            let end = rich.text[..range.end].chars().count();
+            rich.delete_char_range(start..end);
+            rich.insert_text(replacement, start);
+            source.replace_range(block.range.clone(), &rich.xml());
+            changed += 1;
+        }
+        if changed == 0 { return None; }
+        parse(&source).ok()?;
+        CString::new(serde_json::json!({"xml":source,"changed":changed}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, block_index: usize, inward: bool) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};

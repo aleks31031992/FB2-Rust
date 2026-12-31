@@ -97,6 +97,8 @@ extern "C" char *fb2_rust_insert_annotation(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_block(const char *xml, size_t index, const char *kind);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_merge_container(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_marker_count(const char *xml);
+extern "C" char *fb2_rust_replace_markers(const char *xml, const char *replacement);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -279,6 +281,7 @@ public:
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
         add(service_menu, QStringLiteral("Встроить изображение из файла…"), QKeySequence(), &MainWindow::embedImageFile);
         add(service_menu, QStringLiteral("Вложения и ссылки…"), QKeySequence(), &MainWindow::manageAttachments);
+        add(service_menu, QStringLiteral("Работа с маркерами…"), QKeySequence(), &MainWindow::processMarkers);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
@@ -1331,6 +1334,50 @@ private:
         connect(rename, &QPushButton::clicked, &dialog, [edit_attachment] { edit_attachment(false); });
         connect(remove, &QPushButton::clicked, &dialog, [edit_attachment] { edit_attachment(true); });
         dialog.exec();
+    }
+    void processMarkers() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Маркеры доступны в режиме книги"), 3000); return; }
+        const int cursor_block = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Маркеры"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *raw = fb2_rust_marker_count(synced);
+        if (!raw) { fb2_rust_string_free(synced); QMessageBox::warning(this, QStringLiteral("Маркеры"), QStringLiteral("Не удалось просканировать книгу.")); return; }
+        const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        const int count = info.value("count").toInt();
+        if (count == 0) { fb2_rust_string_free(synced); statusBar()->showMessage(QStringLiteral("Списки с распознанными маркерами не найдены"), 3500); return; }
+        QStringList examples;
+        const auto items = info.value("items").toArray();
+        for (int i = 0; i < qMin(5, items.size()); ++i) examples << QStringLiteral("• %1").arg(items.at(i).toObject().value("text").toString());
+        const QStringList choices{QStringLiteral("•"), QStringLiteral("●"), QStringLiteral("○"), QStringLiteral("▪"), QStringLiteral("■"), QStringLiteral("□"), QStringLiteral("–"), QStringLiteral("—"), QStringLiteral("►"), QStringLiteral("◆"), QStringLiteral("◇"), QStringLiteral("✓")};
+        bool ok = false;
+        const QString marker = QInputDialog::getItem(this, QStringLiteral("Работа с маркерами"), QStringLiteral("Новый знак для %1 распознанных пунктов:").arg(count), choices, 0, false, &ok);
+        if (!ok) { fb2_rust_string_free(synced); return; }
+        const auto answer = QMessageBox::question(this, QStringLiteral("Подтверждение замены маркеров"),
+            QStringLiteral("Заменить маркеры в %1 абзацах на «%2»?\n\nПримеры:\n%3")
+                .arg(count).arg(marker, examples.join(QLatin1Char('\n'))), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes) { fb2_rust_string_free(synced); return; }
+        const QByteArray marker_bytes = marker.toUtf8();
+        char *result = fb2_rust_replace_markers(synced, marker_bytes.constData());
+        fb2_rust_string_free(synced);
+        if (!result) { QMessageBox::warning(this, QStringLiteral("Маркеры"), QStringLiteral("Замена не выполнена: список мог измениться или маркеры уже совпадают.")); return; }
+        const auto changed = QJsonDocument::fromJson(QByteArray(result)).object();
+        fb2_rust_string_free(result);
+        xml_ = changed.value("xml").toString();
+        const QByteArray updated = xml_.toUtf8();
+        char *rendered = fb2_rust_render(updated.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Маркеры"), QStringLiteral("Результат не удалось отобразить.")); return; }
+        loading_source_ = true;
+        editor_->setPlainText(QString::fromUtf8(rendered));
+        loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, cursor_block, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(block));
+        dirty_ = true;
+        rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Маркеры заменены в %1 абзацах · сохраните книгу").arg(changed.value("changed").toInt()), 4500);
     }
     void rebuildTree() {
         tree_->clear();
