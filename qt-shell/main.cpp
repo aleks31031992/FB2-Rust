@@ -1,6 +1,7 @@
 #include <QAction>
 #include <algorithm>
 #include <QApplication>
+#include <QDate>
 #include <QCloseEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -46,6 +47,7 @@
 #include <QTextBlock>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QUuid>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QHeaderView>
@@ -176,6 +178,7 @@ public:
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6"));
 
         QMenu *menu = menuBar()->addMenu(QStringLiteral("Файл"));
+        add(menu, QStringLiteral("Новая книга"), QKeySequence(), &MainWindow::newBook);
         add(menu, QStringLiteral("Открыть…"), QKeySequence::Open, &MainWindow::open);
         add(menu, QStringLiteral("Сохранить"), QKeySequence::Save, &MainWindow::save);
         add(menu, QStringLiteral("Сохранить как…"), QKeySequence::SaveAs, &MainWindow::saveAs);
@@ -592,6 +595,35 @@ private:
         path_ = path;
         dirty_ = false;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
+    }
+
+    void newBook() {
+        if (!maybeSave()) return;
+        xml_ = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" "
+            "xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n"
+            "<description><title-info><genre>prose</genre><author><nickname/></author>"
+            "<book-title>Без названия</book-title><lang>ru</lang></title-info>"
+            "<document-info><author><nickname>FB2 Rust</nickname></author><date>%1</date>"
+            "<id>%2</id><version>1.0</version></document-info></description>\n"
+            "<body><section><title><p>Новая книга</p></title><p/></section></body>\n"
+            "</FictionBook>")
+            .arg(QDate::currentDate().toString(Qt::ISODate), QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QByteArray source = xml_.toUtf8();
+        char *rendered = fb2_rust_render(source.constData());
+        if (!rendered) { QMessageBox::warning(this, QStringLiteral("Новая книга"), QStringLiteral("Не удалось создать основу FB2.")); xml_.clear(); return; }
+        editor_->setPlainText(QString::fromUtf8(rendered));
+        fb2_rust_string_free(rendered);
+        source_mode_ = false;
+        editor_stack_->setCurrentWidget(editor_);
+        path_.clear();
+        rebuildTree();
+        refreshBlockInfo();
+        updateBookInfo();
+        refreshDescriptionFields();
+        dirty_ = true;
+        setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — Новая книга"));
     }
 
     void save() { if (path_.isEmpty()) saveAs(); else write(path_); }
