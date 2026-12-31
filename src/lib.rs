@@ -1031,9 +1031,14 @@ pub unsafe extern "C" fn fb2_rust_transform_block(
             "Эпиграф" if matches!(block.parent.as_str(), "section" | "annotation") => {
                 rich.rename("p"); Some("epigraph")
             }
+            "Стихи" if block.parent == "section" => {
+                rich.rename("v"); Some("poem/stanza")
+            }
             _ => return None,
         };
-        let replacement = if let Some(name) = wrapper {
+        let replacement = if wrapper == Some("poem/stanza") {
+            format!("<{prefix}poem><{prefix}stanza>{}</{prefix}stanza></{prefix}poem>", rich.xml())
+        } else if let Some(name) = wrapper {
             format!("<{prefix}{name}>{}</{prefix}{name}>", rich.xml())
         } else {
             rich.xml()
@@ -1069,6 +1074,35 @@ pub unsafe extern "C" fn fb2_rust_insert_epigraph(xml: *const std::ffi::c_char, 
         drop(doc);
         let mut output = source.to_owned();
         output.insert_str(at, &format!("<{prefix}epigraph><{prefix}p/></{prefix}epigraph>\n"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_annotation(xml: *const std::ffi::c_char, index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|node| node.is_element() && node.range() == block.range)?;
+        let parent = node.ancestors().find(|node| node.has_tag_name((NS, "section")))?;
+        if parent.children().any(|child| child.has_tag_name((NS, "annotation"))) { return None; }
+        let at = parent.children().filter(|child| child.is_element()).find(|child| {
+            !matches!(child.tag_name().name(), "title" | "epigraph" | "image")
+        }).map(|child| child.range().start).or_else(|| {
+            let raw = &source[parent.range()];
+            Some(parent.range().start + raw.rfind("</")?)
+        })?;
+        let prefix = parent.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+            .map_or(String::new(), |prefix| format!("{prefix}:"));
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("<{prefix}annotation><{prefix}p/></{prefix}annotation>\n"));
         parse(&output).ok()?;
         CString::new(output).ok().map(CString::into_raw)
     });

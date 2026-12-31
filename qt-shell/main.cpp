@@ -90,6 +90,7 @@ extern "C" char *fb2_rust_run_script(const char *xml, const char *path);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_transform_block(const char *xml, size_t index, const char *command);
 extern "C" char *fb2_rust_insert_epigraph(const char *xml, size_t index);
+extern "C" char *fb2_rust_insert_annotation(const char *xml, size_t index);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
@@ -281,6 +282,8 @@ public:
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Эпиграф"), QKeySequence(Qt::CTRL | Qt::Key_N), &MainWindow::makeEpigraph);
         add(insert_menu, QStringLiteral("Преобразовать абзац в эпиграф"), QKeySequence(), &MainWindow::convertEpigraph);
+        add(insert_menu, QStringLiteral("Стихи из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_P), &MainWindow::makePoem);
+        add(insert_menu, QStringLiteral("Аннотация секции"), QKeySequence(Qt::CTRL | Qt::Key_J), &MainWindow::makeAnnotation);
         add(insert_menu, QStringLiteral("Цитата"), QKeySequence(Qt::ALT | Qt::Key_C), &MainWindow::makeQuote);
         add(insert_menu, QStringLiteral("Подзаголовок"), QKeySequence(Qt::ALT | Qt::Key_S), &MainWindow::makeSubtitle);
         add(insert_menu, QStringLiteral("Автор"), QKeySequence(Qt::ALT | Qt::Key_A), &MainWindow::makeAuthor);
@@ -579,11 +582,29 @@ private:
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Эпиграф добавлен · сохраните книгу"), 3500);
     }
+    void makeAnnotation() {
+        if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для добавления аннотации"), 3500); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Аннотация секции"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+        char *updated = fb2_rust_insert_annotation(synced, static_cast<size_t>(index));
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Аннотацию нельзя добавить в эту секцию либо она уже есть"), 3500); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        rebuildTree();
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Аннотация секции добавлена · сохраните книгу"), 3500);
+    }
     void convertEpigraph() { transformCurrentBlock("Эпиграф"); }
     void makeQuote() { transformCurrentBlock("Цитата"); }
     void makeSubtitle() { transformCurrentBlock("Подзаголовок"); }
     void makeAuthor() { transformCurrentBlock("Автор"); }
     void makeParagraph() { transformCurrentBlock("Текст"); }
+    void makePoem() { transformCurrentBlock("Стихи"); }
 
     void transformCurrentBlock(const char *command) {
         if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для изменения типа абзаца"), 3500); return; }
