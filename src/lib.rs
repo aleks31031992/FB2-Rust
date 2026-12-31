@@ -1064,7 +1064,8 @@ pub unsafe extern "C" fn fb2_rust_insert_epigraph(xml: *const std::ffi::c_char, 
             let raw = &source[parent.range()];
             Some(parent.range().start + raw.rfind("</")?)
         })?;
-        let prefix = parent.lookup_prefix(NS).map_or(String::new(), |prefix| format!("{prefix}:"));
+        let prefix = parent.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+            .map_or(String::new(), |prefix| format!("{prefix}:"));
         drop(doc);
         let mut output = source.to_owned();
         output.insert_str(at, &format!("<{prefix}epigraph><{prefix}p/></{prefix}epigraph>\n"));
