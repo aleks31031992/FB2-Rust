@@ -65,6 +65,15 @@ public:
         QAction *quit = menu->addAction(QStringLiteral("Выход"));
         quit->setShortcut(QKeySequence::Quit);
         connect(quit, &QAction::triggered, this, [this] { close(); });
+        QToolBar *file_bar = addToolBar(QStringLiteral("Файл"));
+        file_bar->setMovable(false);
+        auto *open_button = file_bar->addAction(QStringLiteral("Открыть"));
+        connect(open_button, &QAction::triggered, this, &MainWindow::open);
+        auto *save_button = file_bar->addAction(QStringLiteral("Сохранить"));
+        connect(save_button, &QAction::triggered, this, &MainWindow::save);
+        file_bar->addSeparator();
+        auto *find_button = file_bar->addAction(QStringLiteral("Найти"));
+        connect(find_button, &QAction::triggered, this, &MainWindow::findText);
         QMenu *edit_menu = menuBar()->addMenu(QStringLiteral("Правка"));
         QAction *undo_action = edit_menu->addAction(QStringLiteral("Отменить"));
         undo_action->setShortcut(QKeySequence::Undo);
@@ -204,7 +213,8 @@ private:
     }
     void findText() {
         bool ok = false;
-        const QString needle = QInputDialog::getText(this, QStringLiteral("Найти"), QStringLiteral("Текст:"), QLineEdit::Normal, lastFind_, &ok);
+        const QString selected = editor_->textCursor().hasSelection() ? editor_->textCursor().selectedText() : lastFind_;
+        const QString needle = QInputDialog::getText(this, QStringLiteral("Найти"), QStringLiteral("Текст:"), QLineEdit::Normal, selected, &ok);
         if (!ok || needle.isEmpty()) return;
         lastFind_ = needle;
         if (!editor_->find(needle)) { editor_->moveCursor(QTextCursor::Start); editor_->find(needle); }
@@ -214,7 +224,8 @@ private:
         dialog.setWindowTitle(QStringLiteral("Поиск и замена"));
         auto *layout = new QVBoxLayout(&dialog);
         auto *form = new QFormLayout;
-        auto *needle = new QLineEdit(lastFind_, &dialog);
+        const QString selected = editor_->textCursor().hasSelection() ? editor_->textCursor().selectedText() : lastFind_;
+        auto *needle = new QLineEdit(selected, &dialog);
         auto *replacement = new QLineEdit(&dialog);
         form->addRow(QStringLiteral("Найти:"), needle);
         form->addRow(QStringLiteral("Заменить на:"), replacement);
