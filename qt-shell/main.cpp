@@ -13,6 +13,9 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QPushButton>
+#include <QHBoxLayout>
+#include <QVBoxLayout>
 #include <QUrl>
 #include <QTabWidget>
 #include <QLabel>
@@ -207,23 +210,48 @@ private:
         if (!editor_->find(needle)) { editor_->moveCursor(QTextCursor::Start); editor_->find(needle); }
     }
     void replaceText() {
-        bool ok = false;
-        const QString needle = QInputDialog::getText(this, QStringLiteral("Заменить"), QStringLiteral("Найти:"), QLineEdit::Normal, lastFind_, &ok);
-        if (!ok || needle.isEmpty()) return;
-        lastFind_ = needle;
-        const QString replacement = QInputDialog::getText(this, QStringLiteral("Заменить"), QStringLiteral("Заменить на:"), QLineEdit::Normal, QString(), &ok);
-        if (!ok) return;
-        QTextCursor cursor = editor_->textCursor();
-        cursor.beginEditBlock();
-        cursor.movePosition(QTextCursor::Start);
-        int count = 0;
-        while (editor_->find(needle)) {
-            QTextCursor found = editor_->textCursor();
-            found.insertText(replacement);
-            ++count;
-        }
-        cursor.endEditBlock();
-        statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Поиск и замена"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout;
+        auto *needle = new QLineEdit(lastFind_, &dialog);
+        auto *replacement = new QLineEdit(&dialog);
+        form->addRow(QStringLiteral("Найти:"), needle);
+        form->addRow(QStringLiteral("Заменить на:"), replacement);
+        layout->addLayout(form);
+        auto *buttons = new QHBoxLayout;
+        auto *next = new QPushButton(QStringLiteral("Найти далее"), &dialog);
+        auto *replace = new QPushButton(QStringLiteral("Заменить"), &dialog);
+        auto *all = new QPushButton(QStringLiteral("Заменить всё"), &dialog);
+        auto *close = new QPushButton(QStringLiteral("Закрыть"), &dialog);
+        buttons->addWidget(next); buttons->addWidget(replace); buttons->addWidget(all); buttons->addWidget(close);
+        layout->addLayout(buttons);
+        connect(next, &QPushButton::clicked, &dialog, [this, needle] {
+            lastFind_ = needle->text();
+            if (needle->text().isEmpty() || (!editor_->find(needle->text()) && (editor_->moveCursor(QTextCursor::Start), !editor_->find(needle->text()))))
+                statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 2500);
+        });
+        connect(replace, &QPushButton::clicked, &dialog, [this, needle, replacement] {
+            if (needle->text().isEmpty()) return;
+            lastFind_ = needle->text();
+            if (editor_->textCursor().hasSelection() && editor_->textCursor().selectedText().compare(needle->text(), Qt::CaseInsensitive) == 0)
+                editor_->textCursor().insertText(replacement->text());
+            if (!editor_->find(needle->text()) && (editor_->moveCursor(QTextCursor::Start), !editor_->find(needle->text())))
+                statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 2500);
+        });
+        connect(all, &QPushButton::clicked, &dialog, [this, needle, replacement] {
+            if (needle->text().isEmpty()) return;
+            lastFind_ = needle->text();
+            QTextCursor cursor = editor_->textCursor();
+            cursor.beginEditBlock(); cursor.movePosition(QTextCursor::Start);
+            int count = 0;
+            while (editor_->find(needle->text())) { editor_->textCursor().insertText(replacement->text()); ++count; }
+            cursor.endEditBlock();
+            statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
+        });
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+        dialog.resize(640, 150);
+        dialog.exec();
     }
     void updateBookInfo() {
         const QByteArray source = xml_.toUtf8();
