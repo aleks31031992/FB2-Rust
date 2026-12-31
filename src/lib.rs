@@ -424,7 +424,11 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
 fn placeholder_line(block: &Block) -> Option<String> {
     if let Some(table) = block.table.as_ref() {
         let columns = table.rows.iter().map(|row| row.cells.iter().map(|cell| cell.span("colspan")).sum::<usize>()).max().unwrap_or(0);
-        return Some(format!("⟦ Таблица: {} строк × {} столбцов ⟧", table.rows.len(), columns));
+        let rows = table.rows.iter().map(|row| {
+            let cells = row.cells.iter().map(|cell| cell.text.replace(['\n', '\r'], " ").trim().to_owned()).collect::<Vec<_>>();
+            format!("│ {} │", cells.join(" │ "))
+        }).collect::<Vec<_>>().join(" ║ ");
+        return Some(format!("⟦ Таблица: {} × {} ⟧ {rows}", table.rows.len(), columns));
     }
     if block.kind == "Рисунок" {
         let reference = block.images.first().filter(|value| !value.is_empty()).map_or(String::new(), |value| format!(" · {value}"));
