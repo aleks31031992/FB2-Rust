@@ -1094,6 +1094,38 @@ pub unsafe extern "C" fn fb2_rust_make_section(xml: *const std::ffi::c_char, ind
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_wrap_cite(xml: *const std::ffi::c_char, first_index: usize, last_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || last_index < first_index { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        if last_index >= blocks.len() { return None; }
+        let selected = &blocks[first_index..=last_index];
+        if selected.iter().any(|b| !matches!(b.kind.as_str(), "Текст" | "Интервал")
+            || !matches!(b.parent.as_str(), "section" | "annotation")) { return None; }
+        let first_range = selected.first()?.range.clone();
+        let last_range = selected.last()?.range.clone();
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let first = doc.descendants().find(|n| n.is_element() && n.range() == first_range)?;
+        let last = doc.descendants().find(|n| n.is_element() && n.range() == last_range)?;
+        let parent = first.parent_element()?;
+        if !matches!(parent.tag_name().name(), "section" | "annotation") || last.parent_element() != Some(parent) { return None; }
+        if selected.windows(2).any(|pair| !source[pair[0].range.end..pair[1].range.start].trim().is_empty()) { return None; }
+        let content = source[selected.first()?.range.start..selected.last()?.range.end].to_owned();
+        let start = selected.first()?.range.start;
+        let end = selected.last()?.range.end;
+        let prefix = parent.lookup_prefix(NS).filter(|p| !p.is_empty()).map_or(String::new(), |p| format!("{p}:"));
+        drop(doc);
+        let mut output = source.to_owned();
+        output.replace_range(start..end, &format!("<{prefix}cite>{content}</{prefix}cite>"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_transform_block(
     xml: *const std::ffi::c_char,
     index: usize,

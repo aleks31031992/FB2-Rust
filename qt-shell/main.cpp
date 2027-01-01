@@ -92,6 +92,7 @@ extern "C" char *fb2_rust_link_target(const char *xml, size_t index, size_t star
 extern "C" char *fb2_rust_run_script(const char *xml, const char *path);
 extern "C" char *fb2_rust_make_section(const char *xml, size_t index);
 extern "C" char *fb2_rust_transform_block(const char *xml, size_t index, const char *command);
+extern "C" char *fb2_rust_wrap_cite(const char *xml, size_t first_index, size_t last_index);
 extern "C" char *fb2_rust_insert_epigraph(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_annotation(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_block(const char *xml, size_t index, const char *kind);
@@ -741,7 +742,36 @@ private:
         statusBar()->showMessage(QStringLiteral("Аннотация секции добавлена · сохраните книгу"), 3500);
     }
     void convertEpigraph() { transformCurrentBlock("Эпиграф"); }
-    void makeQuote() { transformCurrentBlock("Цитата"); }
+    void makeQuote() {
+        const QTextCursor selection = editor_->textCursor();
+        if (!source_mode_ && selection.hasSelection()) {
+            const int first = editor_->document()->findBlock(selection.selectionStart()).blockNumber();
+            const int last = editor_->document()->findBlock(qMax(selection.selectionStart(), selection.selectionEnd() - 1)).blockNumber();
+            if (last > first) { wrapSelectionInCite(first, last); return; }
+        }
+        transformCurrentBlock("Цитата");
+    }
+
+    void wrapSelectionInCite(int first, int last) {
+        if (source_mode_ || first < 0 || last < first) return;
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Цитата"), QStringLiteral("Не удалось синхронизировать выбранные абзацы.")); return; }
+        char *updated = fb2_rust_wrap_cite(synced, static_cast<size_t>(first), static_cast<size_t>(last));
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Выберите соседние текстовые абзацы одной секции"), 3500); return; }
+        xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Цитата"), QStringLiteral("Цитату не удалось отобразить.")); return; }
+        loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, first, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(block));
+        dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Выделенные абзацы объединены в цитату · сохраните книгу"), 4000);
+    }
     void makeSubtitle() { transformCurrentBlock("Подзаголовок"); }
     void makeAuthor() { transformCurrentBlock("Автор"); }
     void makeParagraph() { transformCurrentBlock("Текст"); }
