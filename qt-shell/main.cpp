@@ -208,7 +208,7 @@ public:
                 const QString id = QString::number(static_cast<quint64>(container.value(QStringLiteral("id")).toDouble()));
                 const QString key = kind + QLatin1Char(':') + id;
                 auto it = container_ranges.find(key);
-                if (it == container_ranges.end()) container_ranges.insert(key, {block_index, block_index, level, containers.size(), kind});
+                if (it == container_ranges.end()) container_ranges.insert(key, {block_index, block_index, level, static_cast<int>(containers.size()), kind});
                 else it->last_block = block_index;
             }
         }
