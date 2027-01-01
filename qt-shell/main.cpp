@@ -1906,7 +1906,7 @@ private:
                     }
                 }
                 if (table_block < 0) { QMessageBox::information(this, QStringLiteral("Работа с таблицами"), QStringLiteral("В этой книге нет таблиц.")); return; }
-                if (stage == 2 || stage == 3) {
+                if (stage >= 1 && stage <= 3) {
                     const QByteArray current_xml = xml_.toUtf8();
                     char *raw_review = fb2_rust_table_review(current_xml.constData(), static_cast<size_t>(table_block), static_cast<size_t>(stage));
                     if (raw_review) {
@@ -1930,9 +1930,11 @@ private:
                             return;
                         }
                     } else {
-                        QMessageBox::information(this, QStringLiteral("Проверка таблиц"), stage == 2
-                            ? QStringLiteral("Автоматическое исправление названия не найдено. Проверьте абзац перед таблицей или первую строку таблицы.")
-                            : QStringLiteral("Не найдена безопасная строка примечания во всю ширину таблицы."));
+                        QString explanation;
+                        if (stage == 1) explanation = QStringLiteral("Не найдена следующая совместимая таблица для объединения.");
+                        else if (stage == 2) explanation = QStringLiteral("Автоматическое исправление названия не найдено. Проверьте абзац перед таблицей или первую строку таблицы.");
+                        else explanation = QStringLiteral("Не найдена безопасная строка примечания во всю ширину таблицы.");
+                        QMessageBox::information(this, QStringLiteral("Проверка таблиц"), explanation);
                     }
                 }
                 table_block_ = table_block;

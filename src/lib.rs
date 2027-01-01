@@ -893,7 +893,7 @@ fn table_review_inner(node: roxmltree::Node<'_, '_>) -> Option<std::ops::Range<u
 #[no_mangle]
 pub unsafe extern "C" fn fb2_rust_table_review(xml: *const std::ffi::c_char, block_index: usize, stage: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
-    if xml.is_null() || !(stage == 2 || stage == 3) { return std::ptr::null_mut(); }
+    if xml.is_null() || !(1..=3).contains(&stage) { return std::ptr::null_mut(); }
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
@@ -907,7 +907,26 @@ pub unsafe extern "C" fn fb2_rust_table_review(xml: *const std::ffi::c_char, blo
             .map(|(c, cell)| positions[r][c] + cell.span("colspan"))).max()?;
         let prefix = table.open.trim_start_matches('<').split([' ', '>', '\n', '\t', '\r']).next()?.strip_suffix("table").unwrap_or("");
         let mut output = source.to_owned();
-        let message = if stage == 2 {
+        let message = if stage == 1 {
+            let next_index = (block_index + 1..blocks.len()).find(|index| blocks[*index].kind != "Интервал")?;
+            let next_block = &blocks[next_index];
+            let next_table = next_block.table.as_ref()?;
+            if block.sections != next_block.sections || table.open != next_table.open
+                || table.rows.iter().any(|row| row.cells.len() != width)
+                || next_table.rows.iter().any(|row| row.cells.len() != width)
+                || table.rows.iter().chain(&next_table.rows).flat_map(|row| &row.cells)
+                    .any(|cell| cell.span("colspan") != 1 || cell.span("rowspan") != 1)
+                || (block_index + 1..next_index).any(|index| blocks[index].kind != "Интервал") { return None; }
+            let second = document.descendants().find(|n| n.has_tag_name((NS, "table")) && n.range() == next_block.range)?;
+            if node.parent() != second.parent() { return None; }
+            let insert_at = node.range().start + source[node.range()].rfind("</")?;
+            let rows_xml = source[table_review_inner(second)?].to_owned();
+            let mut removals: Vec<_> = blocks[block_index + 1..=next_index].iter().map(|b| b.range.clone()).collect();
+            removals.sort_by(|left, right| right.start.cmp(&left.start));
+            for range in removals { output.replace_range(range, ""); }
+            output.insert_str(insert_at, &rows_xml);
+            String::from("Следующая таблица объединена с текущей")
+        } else if stage == 2 {
             if rows.len() <= 1 { return None; }
             let first = *rows.first()?;
             let cells: Vec<_> = first.children().filter(|n| n.is_element()).collect();
