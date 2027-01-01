@@ -903,8 +903,11 @@ pub unsafe extern "C" fn fb2_rust_table_review(xml: *const std::ffi::c_char, blo
         let node = document.descendants().find(|n| n.has_tag_name((NS, "table")) && n.range() == block.range)?;
         let rows: Vec<_> = node.children().filter(|n| n.has_tag_name((NS, "tr"))).collect();
         let positions = table.positions();
-        let width = table.rows.iter().enumerate().flat_map(|(r, row)| row.cells.iter().enumerate()
-            .map(move |(c, cell)| positions[r][c] + cell.span("colspan"))).max()?;
+        let width = table.rows.iter().enumerate().flat_map(|(r, row)| {
+            let row_positions = &positions[r];
+            row.cells.iter().enumerate()
+                .map(move |(c, cell)| row_positions[c] + cell.span("colspan"))
+        }).max()?;
         let prefix = table.open.trim_start_matches('<').split([' ', '>', '\n', '\t', '\r']).next()?.strip_suffix("table").unwrap_or("");
         let mut output = source.to_owned();
         let message = if stage == 1 {
