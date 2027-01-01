@@ -164,6 +164,14 @@ private:
     CtrlClickHandler ctrl_click_handler_;
 };
 
+struct XmlTag {
+    int start = 0;
+    int end = 0;
+    QString name;
+    bool closing = false;
+    bool self_closing = false;
+};
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
@@ -241,6 +249,8 @@ public:
         add(edit_menu, QStringLiteral("Найти далее"), QKeySequence(Qt::Key_F3), &MainWindow::findNext);
         add(edit_menu, QStringLiteral("Найти предыдущее"), QKeySequence(Qt::SHIFT | Qt::Key_F3), &MainWindow::findPrevious);
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
+        add(edit_menu, QStringLiteral("Перейти к парному тегу"), QKeySequence(), &MainWindow::gotoMatchingTag);
+        add(edit_menu, QStringLiteral("Перейти к ошибочному тегу"), QKeySequence(), &MainWindow::gotoWrongTag);
         add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
         add(edit_menu, QStringLiteral("Склеить со следующим блоком"), QKeySequence(Qt::ALT | Qt::Key_Delete), &MainWindow::mergeContainer);
         add(edit_menu, QStringLiteral("Клонировать секцию или блок"), QKeySequence(), &MainWindow::cloneContainer);
@@ -1080,6 +1090,132 @@ private:
     }
     void findNext() { findAgain(false); }
     void findPrevious() { findAgain(true); }
+    QVector<XmlTag> xmlTags(const QString &source) const {
+        QVector<XmlTag> tags;
+        int i = 0;
+        const auto is_name_start = [](QChar ch) { return ch.isLetter() || ch == QLatin1Char('_') || ch == QLatin1Char(':'); };
+        const auto is_name_char = [](QChar ch) {
+            return ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char(':')
+                || ch == QLatin1Char('-') || ch == QLatin1Char('.');
+        };
+        while (i < source.size()) {
+            if (source.at(i) != QLatin1Char('<')) { ++i; continue; }
+            if (source.mid(i, 4) == QStringLiteral("<!--")) {
+                const int end = source.indexOf(QStringLiteral("-->"), i + 4);
+                if (end < 0) break;
+                i = end + 3;
+                continue;
+            }
+            if (source.mid(i, 9) == QStringLiteral("<![CDATA[")) {
+                const int end = source.indexOf(QStringLiteral("]]>") , i + 9);
+                if (end < 0) break;
+                i = end + 3;
+                continue;
+            }
+            if (source.mid(i, 2) == QStringLiteral("<?")) {
+                const int end = source.indexOf(QStringLiteral("?>"), i + 2);
+                if (end < 0) break;
+                i = end + 2;
+                continue;
+            }
+            if (source.mid(i, 2) == QStringLiteral("<!")) {
+                int bracket_depth = 0;
+                QChar quote;
+                int end = i + 2;
+                for (; end < source.size(); ++end) {
+                    const QChar ch = source.at(end);
+                    if (!quote.isNull()) { if (ch == quote) quote = QChar(); continue; }
+                    if (ch == QLatin1Char('\"') || ch == QLatin1Char('\'')) { quote = ch; continue; }
+                    if (ch == QLatin1Char('[')) ++bracket_depth;
+                    else if (ch == QLatin1Char(']')) bracket_depth = qMax(0, bracket_depth - 1);
+                    else if (ch == QLatin1Char('>') && bracket_depth == 0) break;
+                }
+                if (end >= source.size()) break;
+                i = end + 1;
+                continue;
+            }
+
+            int cursor = i + 1;
+            bool closing = false;
+            if (cursor < source.size() && source.at(cursor) == QLatin1Char('/')) { closing = true; ++cursor; }
+            if (cursor >= source.size() || !is_name_start(source.at(cursor))) { ++i; continue; }
+            const int name_start = cursor++;
+            while (cursor < source.size() && is_name_char(source.at(cursor))) ++cursor;
+            const QString name = source.mid(name_start, cursor - name_start);
+            QChar quote;
+            int end = cursor;
+            for (; end < source.size(); ++end) {
+                const QChar ch = source.at(end);
+                if (!quote.isNull()) { if (ch == quote) quote = QChar(); continue; }
+                if (ch == QLatin1Char('\"') || ch == QLatin1Char('\'')) { quote = ch; continue; }
+                if (ch == QLatin1Char('>')) break;
+            }
+            if (end >= source.size()) break;
+            int last = end - 1;
+            while (last >= cursor && source.at(last).isSpace()) --last;
+            tags.append(XmlTag{i, end + 1, name, closing, !closing && last >= cursor && source.at(last) == QLatin1Char('/')});
+            i = end + 1;
+        }
+        return tags;
+    }
+    void gotoMatchingTag() {
+        if (!source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в исходный XML, чтобы перейти к тегу"), 3500); return; }
+        const QString source = xml_editor_->toPlainText();
+        const QVector<XmlTag> tags = xmlTags(source);
+        const int position = xml_editor_->textCursor().position();
+        int current = -1;
+        for (int i = 0; i < tags.size(); ++i) if (position >= tags[i].start && position <= tags[i].end) { current = i; break; }
+        if (current < 0) { statusBar()->showMessage(QStringLiteral("Поставьте курсор внутри открывающего или закрывающего тега"), 3500); return; }
+        const XmlTag tag = tags[current];
+        if (tag.self_closing) { statusBar()->showMessage(QStringLiteral("У этого тега нет пары"), 3000); return; }
+        int depth = 0;
+        int match = -1;
+        if (!tag.closing) {
+            for (int i = current + 1; i < tags.size(); ++i) {
+                if (tags[i].name != tag.name) continue;
+                if (tags[i].closing) { if (depth == 0) { match = i; break; } --depth; }
+                else if (!tags[i].self_closing) ++depth;
+            }
+        } else {
+            for (int i = current - 1; i >= 0; --i) {
+                if (tags[i].name != tag.name) continue;
+                if (!tags[i].closing && !tags[i].self_closing) { if (depth == 0) { match = i; break; } --depth; }
+                else if (tags[i].closing) ++depth;
+            }
+        }
+        if (match < 0) { statusBar()->showMessage(QStringLiteral("Парный тег не найден"), 3000); return; }
+        QTextCursor cursor(xml_editor_->document());
+        cursor.setPosition(tags[match].start);
+        cursor.setPosition(tags[match].end, QTextCursor::KeepAnchor);
+        xml_editor_->setTextCursor(cursor);
+        xml_editor_->setFocus();
+    }
+    void gotoWrongTag() {
+        if (!source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в исходный XML, чтобы проверить теги"), 3500); return; }
+        const QVector<XmlTag> tags = xmlTags(xml_editor_->toPlainText());
+        QVector<int> stack;
+        QVector<int> wrong;
+        for (int i = 0; i < tags.size(); ++i) {
+            if (!tags[i].closing) { if (!tags[i].self_closing) stack.append(i); continue; }
+            int matching_open = -1;
+            for (int j = stack.size() - 1; j >= 0; --j) if (tags[stack[j]].name == tags[i].name) { matching_open = j; break; }
+            if (matching_open < 0) { wrong.append(i); continue; }
+            for (int j = stack.size() - 1; j > matching_open; --j) if (!wrong.contains(stack[j])) wrong.append(stack[j]);
+            stack.resize(matching_open);
+        }
+        for (const int open : stack) if (!wrong.contains(open)) wrong.append(open);
+        if (wrong.isEmpty()) { statusBar()->showMessage(QStringLiteral("Несовпадающих открывающих и закрывающих тегов не найдено"), 3500); return; }
+        std::sort(wrong.begin(), wrong.end(), [&tags](int left, int right) { return tags[left].start < tags[right].start; });
+        const int position = xml_editor_->textCursor().position();
+        int target = wrong.front();
+        for (const int candidate : wrong) if (tags[candidate].start > position) { target = candidate; break; }
+        QTextCursor cursor(xml_editor_->document());
+        cursor.setPosition(tags[target].start);
+        cursor.setPosition(tags[target].end, QTextCursor::KeepAnchor);
+        xml_editor_->setTextCursor(cursor);
+        xml_editor_->setFocus();
+        statusBar()->showMessage(QStringLiteral("Возможная ошибка в теге %1").arg(tags[target].name), 3500);
+    }
     void replaceText() {
         searchDialog(true);
     }
