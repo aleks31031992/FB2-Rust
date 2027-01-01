@@ -207,6 +207,8 @@ public:
         add(menu, QStringLiteral("Открыть…"), QKeySequence::Open, &MainWindow::open);
         add(menu, QStringLiteral("Сохранить"), QKeySequence::Save, &MainWindow::save);
         add(menu, QStringLiteral("Сохранить как…"), QKeySequence::SaveAs, &MainWindow::saveAs);
+        recent_menu_ = menu->addMenu(QStringLiteral("Недавние книги"));
+        connect(recent_menu_, &QMenu::aboutToShow, this, [this] { rebuildRecentFilesMenu(); });
         add(menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         menu->addSeparator();
         QAction *quit = menu->addAction(QStringLiteral("Выход"));
@@ -303,6 +305,7 @@ public:
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
         script_folders_ = settings.value(QStringLiteral("scriptFolders")).toStringList();
+        recent_files_ = settings.value(QStringLiteral("recentFiles")).toStringList();
         find_history_ = settings.value(QStringLiteral("findHistory")).toStringList();
         replace_history_ = settings.value(QStringLiteral("replaceHistory")).toStringList();
         script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
@@ -899,6 +902,12 @@ private:
         if (!maybeSave()) return;
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Открыть FB2"), QString(), QStringLiteral("FB2 (*.fb2);;Все файлы (*.*)"));
         if (path.isEmpty()) return;
+        openPath(path);
+    }
+    void openRecent(const QString &path) {
+        if (maybeSave()) openPath(path);
+    }
+    void openPath(const QString &path) {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
         const QByteArray file_data = file.readAll();
@@ -919,8 +928,33 @@ private:
         updateBookInfo();
         refreshDescriptionFields();
         path_ = path;
+        rememberRecentFile(path);
         dirty_ = false;
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6 — %1").arg(path));
+    }
+
+    void rebuildRecentFilesMenu() {
+        recent_menu_->clear();
+        if (recent_files_.isEmpty()) {
+            QAction *empty = recent_menu_->addAction(QStringLiteral("Нет недавних книг"));
+            empty->setEnabled(false);
+            return;
+        }
+        for (const QString &path : recent_files_) {
+            const QFileInfo info(path);
+            QAction *item = recent_menu_->addAction(info.fileName().isEmpty() ? path : info.fileName());
+            item->setToolTip(path);
+            item->setEnabled(info.exists());
+            connect(item, &QAction::triggered, this, [this, path] { openRecent(path); });
+        }
+    }
+    void rememberRecentFile(const QString &path) {
+        const QString absolute_path = QFileInfo(path).absoluteFilePath();
+        recent_files_.removeAll(absolute_path);
+        recent_files_.prepend(absolute_path);
+        while (recent_files_.size() > 10) recent_files_.removeLast();
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        settings.setValue(QStringLiteral("recentFiles"), recent_files_);
     }
 
     void newBook() {
@@ -956,7 +990,7 @@ private:
     void save() { if (path_.isEmpty()) saveAs(); else write(path_); }
     void saveAs() {
         const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Сохранить FB2"), QString(), QStringLiteral("FB2 (*.fb2);;Все файлы (*.*)"));
-        if (!path.isEmpty()) { path_ = path; write(path); }
+        if (!path.isEmpty()) write(path);
     }
     void write(const QString &path) {
         QString base_xml = source_mode_ ? xml_editor_->toPlainText() : xml_;
@@ -1011,6 +1045,8 @@ private:
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
         else {
             xml_ = normalized_xml;
+            path_ = QFileInfo(path).absoluteFilePath();
+            rememberRecentFile(path_);
             if (source_mode_) { loading_source_ = true; xml_editor_->setPlainText(xml_); loading_source_ = false; }
             dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         }
@@ -1816,7 +1852,9 @@ private:
     QPlainTextEdit *history_editor_ = nullptr;
     QTabWidget *property_tabs_ = nullptr;
     QMenu *script_menu_ = nullptr;
+    QMenu *recent_menu_ = nullptr;
     QStringList script_folders_;
+    QStringList recent_files_;
     QWidget *table_page_ = nullptr;
     QTableWidget *table_editor_ = nullptr;
     int table_block_ = -1;
