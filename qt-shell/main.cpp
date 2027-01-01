@@ -230,6 +230,8 @@ public:
         connect(redo_action, &QAction::triggered, editor_, &QTextEdit::redo);
         edit_menu->addSeparator();
         add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
+        add(edit_menu, QStringLiteral("Найти далее"), QKeySequence(Qt::Key_F3), &MainWindow::findNext);
+        add(edit_menu, QStringLiteral("Найти предыдущее"), QKeySequence(Qt::SHIFT | Qt::Key_F3), &MainWindow::findPrevious);
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
         add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
         add(edit_menu, QStringLiteral("Склеить со следующим блоком"), QKeySequence(Qt::ALT | Qt::Key_Delete), &MainWindow::mergeContainer);
@@ -1004,8 +1006,27 @@ private:
     void findText() {
         searchDialog(false);
     }
+    void findNext() { findAgain(false); }
+    void findPrevious() { findAgain(true); }
     void replaceText() {
         searchDialog(true);
+    }
+    void findAgain(bool backward) {
+        if (lastFind_.isEmpty()) { findText(); return; }
+        QString error;
+        const auto pattern = searchPattern(lastFind_, lastFindRegex_, lastFindCaseSensitive_, lastFindWholeWord_, &error);
+        if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
+        QTextDocument::FindFlags flags;
+        if (backward) flags |= QTextDocument::FindBackward;
+        QTextCursor found = editor_->document()->find(pattern, editor_->textCursor(), flags);
+        if (found.isNull()) {
+            QTextCursor edge(editor_->document());
+            edge.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+            found = editor_->document()->find(pattern, edge, flags);
+        }
+        if (found.isNull()) { statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 3000); return; }
+        editor_->setTextCursor(found);
+        editor_->setFocus();
     }
     QRegularExpression searchPattern(const QString &query, bool regex, bool case_sensitive, bool whole_word, QString *error) const {
         if (query.isEmpty()) { *error = QStringLiteral("Введите текст для поиска"); return {}; }
@@ -1051,6 +1072,9 @@ private:
         if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return false; }
         rememberSearch(&find_history_, query);
         lastFind_ = query;
+        lastFindRegex_ = regex->isChecked();
+        lastFindCaseSensitive_ = case_sensitive->isChecked();
+        lastFindWholeWord_ = whole_word->isChecked();
         QTextDocument::FindFlags flags;
         if (backward) flags |= QTextDocument::FindBackward;
         QTextCursor found = editor_->document()->find(pattern, editor_->textCursor(), flags);
@@ -1768,6 +1792,9 @@ private:
     QString xml_;
     QString charset_ = QStringLiteral("UTF-8");
     QString lastFind_;
+    bool lastFindRegex_ = false;
+    bool lastFindCaseSensitive_ = false;
+    bool lastFindWholeWord_ = false;
     QStringList find_history_;
     QStringList replace_history_;
     QLabel *block_info_ = nullptr;
