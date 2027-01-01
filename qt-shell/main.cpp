@@ -180,7 +180,7 @@ public:
             for (int level = 0; level < path.size(); ++level) {
                 const QString id = QString::number(static_cast<quint64>(path.at(level).toDouble()));
                 auto it = ranges.find(id);
-                if (it == ranges.end()) ranges.insert(id, {block_index, block_index, level, path.size()});
+                if (it == ranges.end()) ranges.insert(id, {block_index, block_index, level, static_cast<int>(path.size())});
                 else (*it)[1] = block_index;
             }
         }
