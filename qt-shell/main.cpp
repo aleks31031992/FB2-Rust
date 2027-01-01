@@ -302,7 +302,7 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Вставить изображение из файла…"), QKeySequence(), &MainWindow::insertImageFile);
-        add(insert_menu, QStringLiteral("Вставить таблицу 1 × 1"), QKeySequence(), &MainWindow::insertTable);
+        add(insert_menu, QStringLiteral("Вставить таблицу…"), QKeySequence(), &MainWindow::insertTable);
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Новая секция из абзаца"), QKeySequence(Qt::SHIFT | Qt::Key_Return), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
@@ -790,7 +790,15 @@ private:
     }
     void insertParagraph() { insertBlock("p"); }
     void insertEmptyLine() { insertBlock("empty-line"); }
-    void insertTable() { insertBlock("table"); }
+    void insertTable() {
+        bool ok = false;
+        const int rows = QInputDialog::getInt(this, QStringLiteral("Новая таблица"), QStringLiteral("Строки:"), 2, 1, 50, 1, &ok);
+        if (!ok) return;
+        const int columns = QInputDialog::getInt(this, QStringLiteral("Новая таблица"), QStringLiteral("Столбцы:"), 2, 1, 50, 1, &ok);
+        if (!ok) return;
+        const QByteArray kind = QStringLiteral("table:%1:%2").arg(rows).arg(columns).toUtf8();
+        insertBlock(kind.constData());
+    }
 
     void insertBlock(const char *kind) {
         if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для добавления блока"), 3500); return; }

@@ -1296,7 +1296,7 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let kind = CStr::from_ptr(kind).to_str().ok()?;
-        if !matches!(kind, "p" | "empty-line" | "table") { return None; }
+        if !matches!(kind, "p" | "empty-line") && !kind.starts_with("table:") { return None; }
         let blocks = parse(source).ok()?;
         let block = blocks.get(index)?;
         let doc = roxmltree::Document::parse(source).ok()?;
@@ -1310,8 +1310,15 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
         let element = match kind {
             "p" => format!("<{prefix}p></{prefix}p>"),
             "empty-line" => format!("<{prefix}empty-line/>"),
-            "table" => format!("<{prefix}table><{prefix}tr><{prefix}td><{prefix}p/></{prefix}td></{prefix}tr></{prefix}table>"),
-            _ => return None,
+            _ => {
+                let mut dimensions = kind.strip_prefix("table:")?.split(':');
+                let rows = dimensions.next()?.parse::<usize>().ok()?;
+                let columns = dimensions.next()?.parse::<usize>().ok()?;
+                if dimensions.next().is_some() || !(1..=50).contains(&rows) || !(1..=50).contains(&columns) { return None; }
+                let cell = format!("<{prefix}td><{prefix}p/></{prefix}td>");
+                let row = format!("<{prefix}tr>{}</{prefix}tr>", cell.repeat(columns));
+                format!("<{prefix}table>{}</{prefix}table>", row.repeat(rows))
+            }
         };
         let mut output = source.to_owned();
         output.insert_str(at, &format!("\n{element}"));
