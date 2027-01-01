@@ -1139,6 +1139,16 @@ private:
             dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         }
     }
+    QTextDocument *searchDocument() const {
+        return source_mode_ ? xml_editor_->document() : editor_->document();
+    }
+    QTextCursor searchCursor() const {
+        return source_mode_ ? xml_editor_->textCursor() : editor_->textCursor();
+    }
+    void setSearchCursor(const QTextCursor &cursor) {
+        if (source_mode_) { xml_editor_->setTextCursor(cursor); xml_editor_->setFocus(); }
+        else { editor_->setTextCursor(cursor); editor_->setFocus(); }
+    }
     void findText() {
         searchDialog(false);
     }
@@ -1280,15 +1290,15 @@ private:
         if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
         QTextDocument::FindFlags flags;
         if (backward) flags |= QTextDocument::FindBackward;
-        QTextCursor found = editor_->document()->find(pattern, editor_->textCursor(), flags);
+        QTextDocument *document = searchDocument();
+        QTextCursor found = document->find(pattern, searchCursor(), flags);
         if (found.isNull()) {
-            QTextCursor edge(editor_->document());
+            QTextCursor edge(document);
             edge.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
-            found = editor_->document()->find(pattern, edge, flags);
+            found = document->find(pattern, edge, flags);
         }
         if (found.isNull()) { statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 3000); return; }
-        editor_->setTextCursor(found);
-        editor_->setFocus();
+        setSearchCursor(found);
     }
     QRegularExpression searchPattern(const QString &query, bool regex, bool case_sensitive, bool whole_word, QString *error) const {
         if (query.isEmpty()) { *error = QStringLiteral("Введите текст для поиска"); return {}; }
@@ -1339,15 +1349,15 @@ private:
         lastFindWholeWord_ = whole_word->isChecked();
         QTextDocument::FindFlags flags;
         if (backward) flags |= QTextDocument::FindBackward;
-        QTextCursor found = editor_->document()->find(pattern, editor_->textCursor(), flags);
+        QTextDocument *document = searchDocument();
+        QTextCursor found = document->find(pattern, searchCursor(), flags);
         if (found.isNull()) {
-            QTextCursor edge(editor_->document());
+            QTextCursor edge(document);
             edge.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
-            found = editor_->document()->find(pattern, edge, flags);
+            found = document->find(pattern, edge, flags);
         }
         if (found.isNull()) { statusBar()->showMessage(QStringLiteral("Совпадение не найдено"), 3000); return false; }
-        editor_->setTextCursor(found);
-        editor_->setFocus();
+        setSearchCursor(found);
         return true;
     }
     void searchDialog(bool with_replace) {
@@ -1355,7 +1365,8 @@ private:
         dialog.setWindowTitle(with_replace ? QStringLiteral("Поиск и замена") : QStringLiteral("Найти"));
         auto *layout = new QVBoxLayout(&dialog);
         auto *form = new QFormLayout;
-        const QString selected = editor_->textCursor().hasSelection() ? editor_->textCursor().selectedText() : lastFind_;
+        const QTextCursor initial_cursor = searchCursor();
+        const QString selected = initial_cursor.hasSelection() ? initial_cursor.selectedText() : lastFind_;
         auto *needle = new QComboBox(&dialog);
         needle->setEditable(true);
         needle->setInsertPolicy(QComboBox::NoInsert);
@@ -1396,18 +1407,20 @@ private:
             findMatch(needle, regex, case_sensitive, whole_word, true);
         });
         if (replace) connect(replace, &QPushButton::clicked, &dialog, [this, needle, replacement, regex, case_sensitive, whole_word] {
-            if (!editor_->textCursor().hasSelection() && !findMatch(needle, regex, case_sensitive, whole_word, false)) return;
+            if (!searchCursor().hasSelection() && !findMatch(needle, regex, case_sensitive, whole_word, false)) return;
             QString error;
             const auto pattern = searchPattern(needle->currentText(), regex->isChecked(), case_sensitive->isChecked(), whole_word->isChecked(), &error);
             if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
-            const QString selected_text = editor_->textCursor().selectedText();
+            const QString selected_text = searchCursor().selectedText();
             const auto match = pattern.match(selected_text);
             if (!match.hasMatch() || match.capturedStart() != 0 || match.capturedLength() != selected_text.size()) {
                 findMatch(needle, regex, case_sensitive, whole_word, false); return;
             }
             rememberSearch(&find_history_, needle->currentText());
             rememberSearch(&replace_history_, replacement->currentText());
-            editor_->textCursor().insertText(expandReplacement(replacement->currentText(), match));
+            QTextCursor cursor = searchCursor();
+            cursor.insertText(expandReplacement(replacement->currentText(), match));
+            setSearchCursor(cursor);
             findMatch(needle, regex, case_sensitive, whole_word, false);
         });
         if (all) connect(all, &QPushButton::clicked, &dialog, [this, needle, replacement, regex, case_sensitive, whole_word] {
@@ -1416,12 +1429,13 @@ private:
             if (!pattern.isValid()) { statusBar()->showMessage(error, 4500); return; }
             rememberSearch(&find_history_, needle->currentText());
             rememberSearch(&replace_history_, replacement->currentText());
-            QTextCursor cursor(editor_->document());
+            QTextDocument *document = searchDocument();
+            QTextCursor cursor(document);
             cursor.movePosition(QTextCursor::Start);
             cursor.beginEditBlock();
             int count = 0;
             while (true) {
-                QTextCursor found = editor_->document()->find(pattern, cursor);
+                QTextCursor found = document->find(pattern, cursor);
                 if (found.isNull()) break;
                 const auto match = pattern.match(found.selectedText());
                 if (!match.hasMatch()) break;
@@ -1433,6 +1447,7 @@ private:
                 ++count;
             }
             cursor.endEditBlock();
+            setSearchCursor(cursor);
             statusBar()->showMessage(QStringLiteral("Заменено: %1").arg(count), 4000);
         });
         connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
