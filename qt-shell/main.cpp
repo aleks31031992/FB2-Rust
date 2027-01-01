@@ -1824,6 +1824,36 @@ private:
             QMessageBox::warning(this, QStringLiteral("Ошибка скрипта"), result.value("error").toString());
             return;
         }
+        const QString message = result.value("message").toString();
+        if (message.startsWith(QStringLiteral("@review:"))) {
+            const auto request = QJsonDocument::fromJson(message.mid(8).toUtf8()).object();
+            if (request.contains(QStringLiteral("marker"))) {
+                processMarkers();
+                return;
+            }
+            const int stage = request.value(QStringLiteral("stage")).toInt();
+            if (stage >= 1 && stage <= 4) {
+                int table_block = editor_->textCursor().blockNumber();
+                if (table_block < 0 || table_block >= block_info_data_.size()
+                    || block_info_data_.at(table_block).toObject().value(QStringLiteral("kind")).toString() != QStringLiteral("Таблица")) {
+                    table_block = -1;
+                    for (int i = 0; i < block_info_data_.size(); ++i) {
+                        if (block_info_data_.at(i).toObject().value(QStringLiteral("kind")).toString() == QStringLiteral("Таблица")) { table_block = i; break; }
+                    }
+                }
+                if (table_block < 0) { QMessageBox::information(this, QStringLiteral("Работа с таблицами"), QStringLiteral("В этой книге нет таблиц.")); return; }
+                table_block_ = table_block;
+                refreshTableEditor();
+                property_tabs_->setCurrentWidget(table_page_);
+                static const QStringList stage_names{
+                    QStringLiteral("Объединение и структура ячеек"), QStringLiteral("Названия таблиц"),
+                    QStringLiteral("Примечания к таблицам"), QStringLiteral("Заголовочные ячейки")};
+                statusBar()->showMessage(QStringLiteral("Открыта таблица для этапа: %1").arg(stage_names.at(stage - 1)), 6000);
+                return;
+            }
+            QMessageBox::information(this, QStringLiteral("Скрипт"), QStringLiteral("Неизвестный запрос на интерактивную обработку."));
+            return;
+        }
         const QString updated_xml = result.value("xml").toString();
         const QByteArray updated_bytes = updated_xml.toUtf8();
         char *rendered = fb2_rust_render(updated_bytes.constData());
@@ -1847,7 +1877,6 @@ private:
         refreshBlockInfo();
         updateBookInfo();
         refreshDescriptionFields();
-        const QString message = result.value("message").toString();
         statusBar()->showMessage(message.isEmpty() ? QStringLiteral("Скрипт выполнен · сохраните книгу") : message, 6000);
     }
 
