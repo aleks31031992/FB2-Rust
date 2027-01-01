@@ -96,6 +96,7 @@ extern "C" char *fb2_rust_insert_section_image(const char *xml, size_t block_ind
 extern "C" char *fb2_rust_insert_inline_image(const char *xml, size_t block_index, size_t char_position, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_add_binary(const char *xml, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_table_review(const char *xml, size_t block_index, size_t stage);
 extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
 extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
 extern "C" char *fb2_rust_metadata(const char *xml);
@@ -1905,6 +1906,35 @@ private:
                     }
                 }
                 if (table_block < 0) { QMessageBox::information(this, QStringLiteral("Работа с таблицами"), QStringLiteral("В этой книге нет таблиц.")); return; }
+                if (stage == 2 || stage == 3) {
+                    const QByteArray current_xml = xml_.toUtf8();
+                    char *raw_review = fb2_rust_table_review(current_xml.constData(), static_cast<size_t>(table_block), static_cast<size_t>(stage));
+                    if (raw_review) {
+                        const auto review = QJsonDocument::fromJson(QByteArray(raw_review)).object();
+                        fb2_rust_string_free(raw_review);
+                        const QString summary = review.value(QStringLiteral("message")).toString();
+                        if (QMessageBox::question(this, QStringLiteral("Проверка таблиц"), summary + QStringLiteral("\n\nПрименить это изменение?"),
+                            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes) {
+                            const QString updated = review.value(QStringLiteral("xml")).toString();
+                            const QByteArray updated_bytes = updated.toUtf8();
+                            char *rendered = fb2_rust_render(updated_bytes.constData());
+                            if (!rendered) { QMessageBox::warning(this, QStringLiteral("Проверка таблиц"), QStringLiteral("Результат не удалось отобразить.")); return; }
+                            xml_ = updated;
+                            loading_source_ = true;
+                            editor_->setPlainText(QString::fromUtf8(rendered));
+                            loading_source_ = false;
+                            fb2_rust_string_free(rendered);
+                            dirty_ = true;
+                            rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+                            statusBar()->showMessage(summary + QStringLiteral(" · сохраните книгу"), 5000);
+                            return;
+                        }
+                    } else {
+                        QMessageBox::information(this, QStringLiteral("Проверка таблиц"), stage == 2
+                            ? QStringLiteral("Автоматическое исправление названия не найдено. Проверьте абзац перед таблицей или первую строку таблицы.")
+                            : QStringLiteral("Не найдена безопасная строка примечания во всю ширину таблицы."));
+                    }
+                }
                 table_block_ = table_block;
                 refreshTableEditor();
                 property_tabs_->setCurrentWidget(table_page_);

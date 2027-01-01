@@ -867,6 +867,90 @@ pub unsafe extern "C" fn fb2_rust_table_action(xml: *const std::ffi::c_char, blo
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
 }
 
+fn table_review_caption(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)^\s*(таблица|табл\.?)\s*(№\s*)?(\d+(?:[.-]\d+)*)(?:[\s.]*[-‐—−][\s.]*|[\s.]*)").ok()?;
+    let captures = re.captures(text)?;
+    let mut prefix = captures.get(1)?.as_str().to_owned();
+    if prefix.to_lowercase() == "табл" { prefix.push('.'); }
+    let mut title = format!("{prefix} {}{}.", if captures.get(2).is_some() { "№ " } else { "" }, captures.get(3)?.as_str());
+    let rest = text[captures.get(0)?.end()..].trim();
+    if !rest.is_empty() {
+        let word: String = rest.chars().take_while(|ch| ch.is_alphabetic()).collect();
+        if word.chars().count() > 1 && word.chars().all(char::is_lowercase) {
+            let first = rest.chars().next()?;
+            title.extend(first.to_uppercase());
+            title.push_str(&rest[first.len_utf8()..]);
+        } else { title.push_str(rest); }
+        if !title.ends_with('.') { title.push('.'); }
+    }
+    Some(title)
+}
+
+fn table_review_inner(node: roxmltree::Node<'_, '_>) -> Option<std::ops::Range<usize>> {
+    Some(node.first_child()?.range().start..node.last_child()?.range().end)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_table_review(xml: *const std::ffi::c_char, block_index: usize, stage: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || !(stage == 2 || stage == 3) { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let table = block.table.as_ref()?;
+        let document = roxmltree::Document::parse(source).ok()?;
+        let node = document.descendants().find(|n| n.has_tag_name((NS, "table")) && n.range() == block.range)?;
+        let rows: Vec<_> = node.children().filter(|n| n.has_tag_name((NS, "tr"))).collect();
+        let positions = table.positions();
+        let width = table.rows.iter().enumerate().flat_map(|(r, row)| row.cells.iter().enumerate()
+            .map(|(c, cell)| positions[r][c] + cell.span("colspan"))).max()?;
+        let prefix = table.open.trim_start_matches('<').split([' ', '>', '\n', '\t', '\r']).next()?.strip_suffix("table").unwrap_or("");
+        let mut output = source.to_owned();
+        let message = if stage == 2 {
+            if rows.len() <= 1 { return None; }
+            let first = *rows.first()?;
+            let cells: Vec<_> = first.children().filter(|n| n.is_element()).collect();
+            let data = table.rows.first()?;
+            if first.attributes().next().is_none() && cells.len() == 1
+                && cells[0].attributes().all(|a| matches!(a.name(), "colspan" | "rowspan" | "align" | "valign"))
+                && data.cells.len() == 1 && data.cells[0].span("rowspan") == 1
+                && data.cells[0].span("colspan") == width
+                && !cells[0].descendants().any(|n| n.has_tag_name((NS, "a")) || n.has_tag_name((NS, "image")) || n.attribute("id").is_some()) {
+                let title = table_review_caption(&data.cells[0].text)?;
+                let safe = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                output.replace_range(first.range(), "");
+                output.insert_str(block.range.start, &format!("<{prefix}p>{safe}</{prefix}p>\n"));
+                format!("Название таблицы вынесено перед таблицей: {title}")
+            } else {
+                let previous = blocks[..block_index].iter().rev().find(|b| b.kind != "Интервал")?;
+                if previous.kind != "Текст" || previous.parent != block.parent
+                    || previous.rich.marks.iter().any(|m| !matches!(m.tag.as_str(), "strong" | "emphasis") || m.open.contains('=')) { return None; }
+                let title = table_review_caption(&previous.rich.text)?;
+                let safe = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                let p = document.descendants().find(|n| n.has_tag_name((NS, "p")) && n.range() == previous.range)?;
+                output.replace_range(table_review_inner(p)?, &safe);
+                format!("Название перед таблицей нормализовано: {title}")
+            }
+        } else {
+            let last = *rows.last()?;
+            let data = table.rows.last()?;
+            let cells: Vec<_> = last.children().filter(|n| n.is_element()).collect();
+            if width <= 1 || cells.len() != 1 || data.cells.len() != 1 || data.cells[0].span("rowspan") != 1
+                || data.cells[0].span("colspan") != width || table_review_caption(&data.cells[0].text).is_some()
+                || last.attributes().next().is_some()
+                || cells[0].attributes().any(|a| !matches!(a.name(), "colspan" | "rowspan" | "align" | "valign")) { return None; }
+            let content = source[table_review_inner(cells[0])?].to_owned();
+            output.insert_str(block.range.end, &format!("\n<{prefix}p>{content}</{prefix}p>"));
+            output.replace_range(last.range(), "");
+            String::from("Примечание вынесено за таблицу")
+        };
+        parse(&output).ok()?;
+        CString::new(serde_json::json!({"xml":output,"message":message}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
