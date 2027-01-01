@@ -238,6 +238,7 @@ pub struct Block {
     pub heading: bool,
     pub depth: usize,
     pub sections: Vec<usize>,
+    pub containers: Vec<(String, usize)>,
     pub group_id: usize,
     pub kind: String,
     pub table: Option<Table>,
@@ -392,6 +393,13 @@ pub fn parse(xml: &str) -> Result<Vec<Block>, String> {
                 .into_iter()
                 .rev()
                 .collect(),
+            containers: n.ancestors()
+                .filter(|a| a.has_tag_name((NS, "cite")) || a.has_tag_name((NS, "epigraph"))
+                    || a.has_tag_name((NS, "poem")) || a.has_tag_name((NS, "stanza"))
+                    || a.has_tag_name((NS, "annotation")) || a.has_tag_name((NS, "history")))
+                .map(|a| (a.tag_name().name().to_owned(), a.id().get() as usize))
+                .collect::<Vec<_>>()
+                .into_iter().rev().collect(),
             heading,
             kind: kind.into(),
             parent: parent.into(),
@@ -552,7 +560,12 @@ pub unsafe extern "C" fn fb2_rust_outline(xml: *const std::ffi::c_char) -> *mut 
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
         let outline = blocks.iter().enumerate().filter(|(_, b)| b.kind == "Заголовок секции")
-            .map(|(index, b)| serde_json::json!({"index": index, "depth": b.depth, "title": b.rich.text}))
+            .map(|(index, b)| serde_json::json!({
+                "index": index,
+                "depth": b.depth,
+                "title": b.rich.text,
+                "sectionId": b.sections.last().copied()
+            }))
             .collect::<Vec<_>>();
         CString::new(serde_json::to_string(&outline).ok()?).ok().map(CString::into_raw)
     });
@@ -568,7 +581,23 @@ pub unsafe extern "C" fn fb2_rust_block_info(xml: *const std::ffi::c_char) -> *m
         let blocks = parse(source).ok()?;
         let info = blocks.iter().enumerate().map(|(index, b)| serde_json::json!({
             "index": index, "kind": b.kind, "depth": b.depth, "heading": b.heading,
-            "text": b.rich.text, "images": b.images, "sections": b.sections
+            "text": b.rich.text, "images": b.images, "sections": b.sections,
+            "containers": b.containers.iter().map(|(kind, id)| serde_json::json!({"kind": kind, "id": id})).collect::<Vec<_>>(),
+            // Qt positions text in UTF-16 code units; keep the editor and Rust
+            // model aligned even when a paragraph contains supplementary chars.
+            "marks": b.rich.marks.iter().filter_map(|mark| {
+                if mark.span.start > mark.span.end || mark.span.end > b.rich.text.len()
+                    || !b.rich.text.is_char_boundary(mark.span.start)
+                    || !b.rich.text.is_char_boundary(mark.span.end) { return None; }
+                let image_count_before = |offset: usize| b.rich.marks.iter().filter(|image| {
+                    image.tag == "image" && image.span.is_empty() && image.close.is_empty()
+                        && image.span.start < offset
+                }).count();
+                let start = b.rich.text[..mark.span.start].encode_utf16().count() + image_count_before(mark.span.start);
+                let end = b.rich.text[..mark.span.end].encode_utf16().count() + image_count_before(mark.span.end);
+                Some(serde_json::json!({"tag": mark.tag, "start": start, "end": end,
+                    "note": mark.open.contains("type=\"note\"") || mark.open.contains("type='note'")}))
+            }).collect::<Vec<_>>()
         })).collect::<Vec<_>>();
         CString::new(serde_json::to_string(&info).ok()?).ok().map(CString::into_raw)
     });
@@ -985,10 +1014,12 @@ pub unsafe extern "C" fn fb2_rust_metadata(xml: *const std::ffi::c_char) -> *mut
             .map(|n| n.text().unwrap_or_default()).unwrap_or_default();
         let language = doc.descendants().find(|n| n.has_tag_name((NS, "lang")))
             .map(|n| n.text().unwrap_or_default()).unwrap_or_default();
-        let authors = doc.descendants().filter(|n| n.has_tag_name((NS, "author")))
+        let authors = doc.descendants().filter(|n| n.has_tag_name((NS, "author"))
+                && n.ancestors().any(|parent| parent.has_tag_name((NS, "title-info"))))
             .map(|a| a.children().filter(|n| n.is_element()).filter_map(|n| n.text())
                 .collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
-        let genres = doc.descendants().filter(|n| n.has_tag_name((NS, "genre")))
+        let genres = doc.descendants().filter(|n| n.has_tag_name((NS, "genre"))
+                && n.ancestors().any(|parent| parent.has_tag_name((NS, "title-info"))))
             .filter_map(|n| n.text()).collect::<Vec<_>>();
         let text_of = |tag: &str| {
             let parent = if tag == "history" { "document-info" } else { "title-info" };

@@ -14,6 +14,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QToolBar>
+#include <QToolButton>
+#include <QStyle>
 #include <QDockWidget>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -30,6 +32,7 @@
 #include <QStringList>
 #include <QPlainTextEdit>
 #include <QColor>
+#include <QColorDialog>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
 #include <QTextImageFormat>
@@ -64,12 +67,15 @@
 #include <QHeaderView>
 #include <QSignalBlocker>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QPair>
 #include <QVector>
 #include <QStackedWidget>
 #include <QSyntaxHighlighter>
 #include <QFontDatabase>
+#include <QSpinBox>
 #include <QHash>
+#include <QSet>
 #include <QScrollArea>
 #include <QSettings>
 #include <QTimer>
@@ -171,17 +177,39 @@ private:
 class LinkTextEdit final : public QTextEdit {
 public:
     using CtrlClickHandler = std::function<void(QTextCursor)>;
+    using TableClickHandler = std::function<void(int, int, int)>;
     using QTextEdit::QTextEdit;
     void setCtrlClickHandler(CtrlClickHandler handler) { ctrl_click_handler_ = std::move(handler); }
+    void setTableClickHandler(TableClickHandler handler) { table_click_handler_ = std::move(handler); }
+    void setTypeLabelsEnabled(bool enabled) { type_labels_enabled_ = enabled; viewport()->update(); }
+    void setFastMode(bool enabled) { fast_mode_ = enabled; viewport()->update(); }
+    void setGuideStyle(const QColor &section, const QHash<QString, QColor> &containers, int width) {
+        section_color_ = section;
+        container_colors_ = containers;
+        guide_width_ = qBound(1, width, 8);
+        viewport()->update();
+    }
     void setBlockInfo(const QJsonArray &info) {
         QHash<QString, QVector<int>> ranges;
+        QHash<QString, ContainerSpan> container_ranges;
         for (int block_index = 0; block_index < info.size(); ++block_index) {
-            const QJsonArray path = info.at(block_index).toObject().value(QStringLiteral("sections")).toArray();
+            const auto block_info = info.at(block_index).toObject();
+            const QJsonArray path = block_info.value(QStringLiteral("sections")).toArray();
             for (int level = 0; level < path.size(); ++level) {
                 const QString id = QString::number(static_cast<quint64>(path.at(level).toDouble()));
                 auto it = ranges.find(id);
                 if (it == ranges.end()) ranges.insert(id, {block_index, block_index, level, static_cast<int>(path.size())});
                 else (*it)[1] = block_index;
+            }
+            const QJsonArray containers = block_info.value(QStringLiteral("containers")).toArray();
+            for (int level = 0; level < containers.size(); ++level) {
+                const auto container = containers.at(level).toObject();
+                const QString kind = container.value(QStringLiteral("kind")).toString();
+                const QString id = QString::number(static_cast<quint64>(container.value(QStringLiteral("id")).toDouble()));
+                const QString key = kind + QLatin1Char(':') + id;
+                auto it = container_ranges.find(key);
+                if (it == container_ranges.end()) container_ranges.insert(key, {block_index, block_index, level, containers.size(), kind});
+                else it->last_block = block_index;
             }
         }
         section_spans_.clear();
@@ -190,15 +218,38 @@ public:
             const QVector<int> span = it.value();
             if (span.size() >= 4) section_spans_.push_back({span[0], span[1], span[2], span[3]});
         }
+        container_spans_.clear();
+        container_spans_.reserve(container_ranges.size());
+        for (auto it = container_ranges.cbegin(); it != container_ranges.cend(); ++it) container_spans_.push_back(it.value());
+        table_spans_.clear();
+        image_placeholders_.clear();
+        type_labels_.clear();
+        for (int block_index = 0; block_index < info.size(); ++block_index) {
+            const auto block = info.at(block_index).toObject();
+            const QString kind = block.value(QStringLiteral("kind")).toString();
+            if (kind == QStringLiteral("Цитата") || kind == QStringLiteral("Эпиграф")
+                || kind == QStringLiteral("Стих") || kind == QStringLiteral("Строфа")
+                || kind == QStringLiteral("Таблица") || kind == QStringLiteral("Рисунок")
+                || kind == QStringLiteral("Автор"))
+                type_labels_.push_back({block_index, kind});
+            if (kind == QStringLiteral("Рисунок") && block.value(QStringLiteral("images")).toArray().isEmpty())
+                image_placeholders_.push_back(block_index);
+            if (kind != QStringLiteral("Таблица")) continue;
+            const auto table = block.value(QStringLiteral("tableData")).toObject();
+            if (table.isEmpty()) continue;
+            table_spans_.push_back({block_index, table.value(QStringLiteral("rows")).toInt(),
+                table.value(QStringLiteral("columns")).toInt(), table.value(QStringLiteral("cells")).toArray()});
+        }
         viewport()->update();
     }
 protected:
     void paintEvent(QPaintEvent *event) override {
         QTextEdit::paintEvent(event);
-        if (section_spans_.isEmpty()) return;
+        if (fast_mode_) return;
+        if (section_spans_.isEmpty() && container_spans_.isEmpty() && table_spans_.isEmpty()
+            && image_placeholders_.isEmpty() && (!type_labels_enabled_ || type_labels_.isEmpty())) return;
         QPainter painter(viewport());
         painter.setClipRect(event->rect());
-        const QColor guide(QStringLiteral("#009600"));
         for (const SectionSpan &span : section_spans_) {
             const QTextBlock first_block = document()->findBlockByNumber(span.first_block);
             const QTextBlock last_block = document()->findBlockByNumber(span.last_block);
@@ -208,8 +259,80 @@ protected:
             end_cursor.movePosition(QTextCursor::EndOfBlock);
             const QRect last_rect = cursorRect(end_cursor);
             const int x = first_rect.left() - (span.depth - span.level) * 18 + 1;
-            painter.setPen(QPen(guide, 2));
+            painter.setPen(QPen(section_color_, guide_width_));
             painter.drawLine(x, first_rect.top(), x, last_rect.bottom());
+        }
+        for (const ContainerSpan &span : container_spans_) {
+            const QTextBlock first_block = document()->findBlockByNumber(span.first_block);
+            const QTextBlock last_block = document()->findBlockByNumber(span.last_block);
+            if (!first_block.isValid() || !last_block.isValid()) continue;
+            const QRect first_rect = cursorRect(QTextCursor(first_block));
+            QTextCursor end_cursor(last_block);
+            end_cursor.movePosition(QTextCursor::EndOfBlock);
+            const QRect last_rect = cursorRect(end_cursor);
+            const int x = first_rect.left() - (span.depth - span.level) * 12 - 2;
+            painter.setPen(QPen(container_colors_.value(span.kind, QColor(Qt::gray)), guide_width_));
+            painter.drawLine(x, first_rect.top(), x, last_rect.bottom());
+        }
+        for (const TableSpan &table : table_spans_) {
+            if (table.rows <= 0 || table.columns <= 0) continue;
+            const QTextBlock block = document()->findBlockByNumber(table.block);
+            if (!block.isValid()) continue;
+            const QRect anchor = cursorRect(QTextCursor(block));
+            const int x = anchor.left();
+            const int y = anchor.top();
+            const int width = qMax(120, viewport()->width() - x - 18);
+            const int row_height = 30;
+            painter.save();
+            painter.setFont(QFont(QStringLiteral("Verdana"), 10));
+            for (const auto &cell_value : table.cells) {
+                const auto cell = cell_value.toObject();
+                const int row = cell.value(QStringLiteral("row")).toInt();
+                const int column = cell.value(QStringLiteral("column")).toInt();
+                const int row_span = qMax(1, cell.value(QStringLiteral("rowspan")).toInt(1));
+                const int column_span = qMax(1, cell.value(QStringLiteral("colspan")).toInt(1));
+                if (row < 0 || column < 0 || row >= table.rows || column >= table.columns) continue;
+                const int left = x + width * column / table.columns;
+                const int right = x + width * qMin(table.columns, column + column_span) / table.columns;
+                const int top = y + row * row_height;
+                const int bottom = y + qMin(table.rows, row + row_span) * row_height;
+                const QRect rect(left, top, qMax(1, right - left), qMax(1, bottom - top));
+                const bool heading = cell.value(QStringLiteral("heading")).toBool();
+                painter.fillRect(rect, heading ? QColor(QStringLiteral("#75ffff")) : QColor(QStringLiteral("#bad5ed")));
+                painter.setPen(QPen(QColor(QStringLiteral("#967814")), 1));
+                painter.drawRect(rect);
+                painter.setPen(heading ? QColor(QStringLiteral("#800080")) : QColor(QStringLiteral("#000080")));
+                painter.drawText(rect.adjusted(5, 2, -5, -2), Qt::AlignVCenter | (heading ? Qt::AlignHCenter : Qt::AlignLeft),
+                    cell.value(QStringLiteral("text")).toString());
+            }
+            painter.setPen(QPen(container_colors_.value(QStringLiteral("table"), QColor(QStringLiteral("#008080"))), guide_width_));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(QRect(x, y, width, row_height * table.rows));
+            painter.restore();
+        }
+        for (const int block_index : image_placeholders_) {
+            const QTextBlock block = document()->findBlockByNumber(block_index);
+            if (!block.isValid()) continue;
+            const QRect anchor = cursorRect(QTextCursor(block));
+            const QRect placeholder(anchor.left(), anchor.top(), qMax(160, qMin(360, viewport()->width() - anchor.left() - 24)), 64);
+            painter.setBrush(QColor(QStringLiteral("#eeeeee")));
+            painter.setPen(QPen(QColor(QStringLiteral("#a0a0a0")), 1));
+            painter.drawRect(placeholder);
+            painter.setPen(QColor(QStringLiteral("#666666")));
+            painter.drawText(placeholder, Qt::AlignCenter, QStringLiteral("Изображение не назначено"));
+        }
+        if (type_labels_enabled_) {
+            painter.save();
+            painter.setFont(QFont(QStringLiteral("Tahoma"), 7));
+            for (const TypeLabel &label : type_labels_) {
+                const QTextBlock block = document()->findBlockByNumber(label.block);
+                if (!block.isValid()) continue;
+                const QRect anchor = cursorRect(QTextCursor(block));
+                const QRect text_rect(anchor.left() + 2, anchor.top() + 1, 90, 12);
+                painter.setPen(QColor(QStringLiteral("#777777")));
+                painter.drawText(text_rect, Qt::AlignLeft | Qt::AlignTop, label.kind);
+            }
+            painter.restore();
         }
     }
     void mousePressEvent(QMouseEvent *event) override {
@@ -218,12 +341,49 @@ protected:
             cursor.select(QTextCursor::WordUnderCursor);
             if (cursor.hasSelection()) { ctrl_click_handler_(cursor); event->accept(); return; }
         }
+        if (event->button() == Qt::LeftButton && table_click_handler_) {
+            for (const TableSpan &table : table_spans_) {
+                if (table.rows <= 0 || table.columns <= 0) continue;
+                const QTextBlock block = document()->findBlockByNumber(table.block);
+                if (!block.isValid()) continue;
+                const QRect anchor = cursorRect(QTextCursor(block));
+                const int x = anchor.left();
+                const int y = anchor.top();
+                const int width = qMax(120, viewport()->width() - x - 18);
+                const QRect table_rect(x, y, width, 30 * table.rows);
+                if (!table_rect.contains(event->pos())) continue;
+                const int row = qBound(0, (event->pos().y() - y) / 30, table.rows - 1);
+                const int column = qBound(0, (event->pos().x() - x) * table.columns / qMax(1, width), table.columns - 1);
+                table_click_handler_(table.block, row, column);
+                event->accept();
+                return;
+            }
+        }
         QTextEdit::mousePressEvent(event);
     }
 private:
     struct SectionSpan { int first_block; int last_block; int level; int depth; };
+    struct ContainerSpan { int first_block; int last_block; int level; int depth; QString kind; };
+    struct TableSpan { int block; int rows; int columns; QJsonArray cells; };
+    struct TypeLabel { int block; QString kind; };
     CtrlClickHandler ctrl_click_handler_;
+    TableClickHandler table_click_handler_;
     QVector<SectionSpan> section_spans_;
+    QVector<ContainerSpan> container_spans_;
+    QVector<TableSpan> table_spans_;
+    QVector<int> image_placeholders_;
+    QVector<TypeLabel> type_labels_;
+    bool type_labels_enabled_ = true;
+    bool fast_mode_ = false;
+    QColor section_color_{QStringLiteral("#009600")};
+    QHash<QString, QColor> container_colors_{{QStringLiteral("cite"), QColor(QStringLiteral("#b46400"))},
+        {QStringLiteral("epigraph"), QColor(QStringLiteral("#0000f0"))},
+        {QStringLiteral("poem"), QColor(QStringLiteral("#202020"))},
+        {QStringLiteral("stanza"), QColor(QStringLiteral("#ff1493"))},
+        {QStringLiteral("annotation"), QColor(QStringLiteral("#2c6b7b"))},
+        {QStringLiteral("history"), QColor(QStringLiteral("#ff1515"))},
+        {QStringLiteral("table"), QColor(QStringLiteral("#008080"))}};
+    int guide_width_ = 2;
 };
 
 struct XmlTag {
@@ -249,7 +409,21 @@ public:
         tree_ = new QTreeWidget;
         tree_->setHeaderLabel(QStringLiteral("Секции"));
         tree_->setMinimumWidth(240);
+        tree_->setFont(QFont(QStringLiteral("Tahoma"), 9));
+        tree_->setIndentation(18);
+        tree_->setUniformRowHeights(true);
+        tree_->setAlternatingRowColors(false);
+        tree_->setStyleSheet(QStringLiteral(
+            "QTreeWidget { background: #ffffff; border: 1px solid #a0a0a0; }"
+            "QHeaderView::section { background: #dcdcdc; border: 1px solid #b0b0b0;"
+            " padding: 2px 4px; font: 8pt Tahoma; }"));
         tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        connect(tree_, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *item) {
+            item->setIcon(0, style()->standardIcon(QStyle::SP_DirOpenIcon));
+        });
+        connect(tree_, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *item) {
+            item->setIcon(0, style()->standardIcon(QStyle::SP_DirClosedIcon));
+        });
         tree_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(tree_, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
             QTreeWidgetItem *item = tree_->itemAt(point);
@@ -262,9 +436,14 @@ public:
             QMenu context(this);
             QAction *right = context.addAction(QStringLiteral("Сдвинуть вправо"));
             connect(right, &QAction::triggered, this, [this] { moveSection(true); });
+            QAction *smart = context.addAction(QStringLiteral("Умно вложить вправо"));
+            smart->setToolTip(QStringLiteral("Вложить выбранные секции в конец предыдущей секции"));
+            connect(smart, &QAction::triggered, this, &MainWindow::moveSectionSmart);
             QAction *left = context.addAction(QStringLiteral("Сдвинуть влево"));
             connect(left, &QAction::triggered, this, [this] { moveSection(false); });
             context.addSeparator();
+            QAction *merge = context.addAction(QStringLiteral("Склеить текущий блок с соседним"));
+            connect(merge, &QAction::triggered, this, &MainWindow::mergeContainer);
             QAction *remove = context.addAction(QStringLiteral("Удалить секцию…"));
             connect(remove, &QAction::triggered, this, &MainWindow::deleteSection);
             context.exec(tree_->viewport()->mapToGlobal(point));
@@ -275,6 +454,12 @@ public:
         editor_->setFont(QFont(QStringLiteral("Verdana"), 12));
         editor_->setAcceptRichText(false);
         link_editor->setCtrlClickHandler([this](QTextCursor cursor) { editor_->setTextCursor(cursor); gotoLinkTarget(); });
+        link_editor->setTableClickHandler([this](int block, int row, int column) {
+            table_block_ = block;
+            refreshTableEditor();
+            if (table_editor_) table_editor_->setCurrentCell(row, column);
+            statusBar()->showMessage(QStringLiteral("Таблица · строка %1, столбец %2").arg(row + 1).arg(column + 1), 2500);
+        });
         xml_editor_ = new QPlainTextEdit;
         xml_editor_->setLineWrapMode(QPlainTextEdit::NoWrap);
         xml_editor_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -284,51 +469,118 @@ public:
         editor_stack_->addWidget(xml_editor_);
 
         auto *description_panel = new QWidget;
-        auto *description_layout = new QHBoxLayout(description_panel);
+        auto *description_layout = new QVBoxLayout(description_panel);
         description_layout->setContentsMargins(6, 4, 6, 4);
-        description_layout->setSpacing(10);
+        description_layout->setSpacing(4);
+        auto *identity_row = new QWidget(description_panel);
+        auto *identity_layout = new QHBoxLayout(identity_row);
+        identity_layout->setContentsMargins(0, 0, 0, 0);
+        identity_layout->setSpacing(4);
+        auto *title_label = new QLabel(QStringLiteral("Название:"), identity_row);
+        auto *language_label = new QLabel(QStringLiteral("Язык:"), identity_row);
+        title_editor_ = new QLineEdit(identity_row);
+        language_editor_ = new QLineEdit(identity_row);
+        title_editor_->setMinimumWidth(280);
+        language_editor_->setMaximumWidth(110);
+        identity_layout->addWidget(title_label);
+        identity_layout->addWidget(title_editor_, 1);
+        identity_layout->addWidget(language_label);
+        identity_layout->addWidget(language_editor_);
+        description_layout->addWidget(identity_row);
+        auto *credits_row = new QWidget(description_panel);
+        auto *credits_layout = new QHBoxLayout(credits_row);
+        credits_layout->setContentsMargins(0, 0, 0, 0);
+        credits_layout->setSpacing(4);
+        auto *author_label = new QLabel(QStringLiteral("Автор:"), credits_row);
+        auto *genre_label = new QLabel(QStringLiteral("Жанр:"), credits_row);
+        authors_editor_ = new QLineEdit(credits_row);
+        genres_editor_ = new QLineEdit(credits_row);
+        authors_editor_->setReadOnly(true);
+        genres_editor_->setReadOnly(true);
+        authors_editor_->setToolTip(QStringLiteral("Редактируется через «Сервис → Данные книги…»"));
+        genres_editor_->setToolTip(QStringLiteral("Редактируется через «Сервис → Данные книги…»"));
+        credits_layout->addWidget(author_label);
+        credits_layout->addWidget(authors_editor_, 1);
+        credits_layout->addWidget(genre_label);
+        credits_layout->addWidget(genres_editor_, 1);
+        description_layout->addWidget(credits_row);
         auto make_description_field = [description_panel](const QString &title, QPlainTextEdit **editor) {
-            auto *field = new QWidget(description_panel);
+            auto *field = new QGroupBox(title, description_panel);
             auto *layout = new QVBoxLayout(field);
-            layout->setContentsMargins(0, 0, 0, 0);
-            layout->setSpacing(3);
-            auto *heading = new QLabel(title, field);
-            auto *line = new QFrame(field);
-            line->setFrameShape(QFrame::HLine);
-            line->setFrameShadow(QFrame::Sunken);
+            layout->setContentsMargins(8, 6, 8, 6);
+            layout->setSpacing(0);
             *editor = new QPlainTextEdit(field);
-            (*editor)->setMinimumHeight(54);
-            layout->addWidget(heading);
-            layout->addWidget(line);
+            (*editor)->setMinimumHeight(42);
+            (*editor)->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
+            (*editor)->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            (*editor)->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             layout->addWidget(*editor);
             return field;
         };
         description_layout->addWidget(make_description_field(QStringLiteral("Аннотация"), &annotation_editor_));
         description_layout->addWidget(make_description_field(QStringLiteral("История"), &history_editor_));
-        description_panel->setStyleSheet(QStringLiteral("background-color: #dcdcdc;"));
+        description_layout->setStretch(0, 1);
+        description_layout->setStretch(1, 1);
+        description_panel->setStyleSheet(QStringLiteral(
+            "QWidget { background-color: #dcdcdc; }"
+            "QGroupBox { background-color: #dcdcdc; border: 1px solid #c0c0c0;"
+            " margin-top: 6px; padding-top: 4px; font: 8pt Tahoma; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #000000; }"
+            "QLineEdit, QPlainTextEdit { background: #ffffff; border: 1px solid #7f9db8; font: 8pt Tahoma; }"));
         annotation_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
         history_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
-        auto *page_splitter = new QSplitter(Qt::Vertical);
+        title_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
+        language_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
+        authors_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
+        genres_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
+        page_splitter_ = new QSplitter(Qt::Vertical);
+        auto *page_splitter = page_splitter_;
         page_splitter->addWidget(description_panel);
         page_splitter->addWidget(editor_stack_);
         page_splitter->setStretchFactor(0, 0);
         page_splitter->setStretchFactor(1, 1);
         page_splitter->setCollapsible(0, true);
-        page_splitter->setSizes({125, 635});
+        page_splitter->setSizes({180, 580});
 
         auto *tree_panel = new QWidget;
         auto *tree_layout = new QVBoxLayout(tree_panel);
         tree_layout->setContentsMargins(0, 0, 0, 0);
         auto *tree_buttons = new QHBoxLayout;
-        auto *outdent_button = new QPushButton(QStringLiteral("Влево"), tree_panel);
-        auto *indent_button = new QPushButton(QStringLiteral("Вправо"), tree_panel);
+        auto *outdent_button = new QToolButton(tree_panel);
+        outdent_button->setText(QStringLiteral("←"));
+        outdent_button->setToolTip(QStringLiteral("Переместить секцию влево, на уровень выше"));
+        outdent_button->setAccessibleName(QStringLiteral("Переместить секцию влево"));
+        auto *indent_button = new QToolButton(tree_panel);
+        indent_button->setText(QStringLiteral("→"));
+        indent_button->setToolTip(QStringLiteral("Переместить секцию внутрь предыдущей"));
+        indent_button->setAccessibleName(QStringLiteral("Переместить секцию вправо"));
+        auto *smart_button = new QToolButton(tree_panel);
+        smart_button->setText(QStringLiteral("⇥"));
+        smart_button->setToolTip(QStringLiteral("Умно вложить выбранные секции в конец предыдущей"));
+        smart_button->setAccessibleName(QStringLiteral("Умно вложить секции вправо"));
+        auto *merge_button = new QToolButton(tree_panel);
+        merge_button->setText(QStringLiteral("↔"));
+        merge_button->setToolTip(QStringLiteral("Склеить текущий блок с соседним блоком того же типа"));
+        merge_button->setAccessibleName(QStringLiteral("Склеить блоки"));
+        auto *delete_button = new QToolButton(tree_panel);
+        delete_button->setText(QStringLiteral("×"));
+        delete_button->setToolTip(QStringLiteral("Удалить секцию, содержащую текущий курсор"));
+        delete_button->setAccessibleName(QStringLiteral("Удалить текущую секцию"));
         tree_buttons->addWidget(outdent_button);
         tree_buttons->addWidget(indent_button);
+        tree_buttons->addWidget(smart_button);
+        tree_buttons->addWidget(merge_button);
+        tree_buttons->addWidget(delete_button);
+        tree_buttons->addStretch(1);
         tree_layout->addLayout(tree_buttons);
         tree_layout->addWidget(tree_);
-        connect(outdent_button, &QPushButton::clicked, this, [this] { moveSection(false); });
-        connect(indent_button, &QPushButton::clicked, this, [this] { moveSection(true); });
-        auto *splitter = new QSplitter;
+        connect(outdent_button, &QToolButton::clicked, this, [this] { moveSection(false); });
+        connect(indent_button, &QToolButton::clicked, this, [this] { moveSection(true); });
+        connect(smart_button, &QToolButton::clicked, this, &MainWindow::moveSectionSmart);
+        connect(merge_button, &QToolButton::clicked, this, &MainWindow::mergeContainer);
+        connect(delete_button, &QToolButton::clicked, this, &MainWindow::deleteSection);
+        main_splitter_ = new QSplitter;
+        auto *splitter = main_splitter_;
         splitter->addWidget(tree_panel);
         splitter->addWidget(page_splitter);
         splitter->setStretchFactor(1, 1);
@@ -350,18 +602,61 @@ public:
         quit->setShortcut(QKeySequence::Quit);
         connect(quit, &QAction::triggered, this, [this] { close(); });
         QToolBar *file_bar = addToolBar(QStringLiteral("Команды"));
+        file_bar->setObjectName(QStringLiteral("commandsToolbar"));
         file_bar->setMovable(false);
+        file_bar->setIconSize(QSize(24, 24));
+        file_bar->setToolButtonStyle(Qt::ToolButtonIconOnly);
         auto *new_button = file_bar->addAction(QStringLiteral("Создать"));
+        new_button->setIcon(style()->standardIcon(QStyle::SP_FileIcon));
+        new_button->setToolTip(QStringLiteral("Новая книга"));
         connect(new_button, &QAction::triggered, this, &MainWindow::newBook);
         auto *open_button = file_bar->addAction(QStringLiteral("Открыть"));
+        open_button->setIcon(style()->standardIcon(QStyle::SP_DialogOpenButton));
+        open_button->setToolTip(QStringLiteral("Открыть книгу"));
         connect(open_button, &QAction::triggered, this, &MainWindow::open);
         auto *save_button = file_bar->addAction(QStringLiteral("Сохранить"));
+        save_button->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+        save_button->setToolTip(QStringLiteral("Сохранить книгу"));
         connect(save_button, &QAction::triggered, this, &MainWindow::save);
         file_bar->addSeparator();
         auto *validate_button = file_bar->addAction(QStringLiteral("Проверить"));
+        validate_button->setIcon(style()->standardIcon(QStyle::SP_DialogApplyButton));
+        validate_button->setToolTip(QStringLiteral("Проверить FB2"));
         connect(validate_button, &QAction::triggered, this, &MainWindow::validateBook);
         file_bar->addSeparator();
+        auto *binary_button = file_bar->addAction(QStringLiteral("Вложение"));
+        binary_button->setIcon(style()->standardIcon(QStyle::SP_DriveCDIcon));
+        binary_button->setToolTip(QStringLiteral("Добавить бинарный объект"));
+        connect(binary_button, &QAction::triggered, this, &MainWindow::addBinaryObject);
+        auto *image_button = file_bar->addAction(QStringLiteral("Рисунок"));
+        image_button->setIcon(style()->standardIcon(QStyle::SP_DesktopIcon));
+        image_button->setToolTip(QStringLiteral("Вставить изображение"));
+        connect(image_button, &QAction::triggered, this, &MainWindow::insertImageFile);
+        file_bar->addSeparator();
+        auto *design_button = file_bar->addAction(QStringLiteral("Дизайн"));
+        design_button->setIcon(style()->standardIcon(QStyle::SP_FileDialogContentsView));
+        design_button->setToolTip(QStringLiteral("Показать редактор книги"));
+        connect(design_button, &QAction::triggered, this, [this] {
+            if (source_mode_) toggleSourceMode();
+            else editor_stack_->setCurrentWidget(editor_);
+        });
+        auto *source_button = file_bar->addAction(QStringLiteral("XML"));
+        source_button->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
+        source_button->setToolTip(QStringLiteral("Показать исходный XML"));
+        connect(source_button, &QAction::triggered, this, [this] {
+            if (!source_mode_) toggleSourceMode();
+            else editor_stack_->setCurrentWidget(xml_editor_);
+        });
+        auto *description_button = file_bar->addAction(QStringLiteral("Описание"));
+        description_button->setIcon(style()->standardIcon(QStyle::SP_DirOpenIcon));
+        description_button->setToolTip(QStringLiteral("Показать или скрыть описание документа"));
+        connect(description_button, &QAction::triggered, description_panel, [description_panel] {
+            description_panel->setVisible(!description_panel->isVisible());
+        });
+        file_bar->addSeparator();
         auto *find_button = file_bar->addAction(QStringLiteral("Найти"));
+        find_button->setIcon(style()->standardIcon(QStyle::SP_FileDialogContentsView));
+        find_button->setToolTip(QStringLiteral("Найти текст"));
         connect(find_button, &QAction::triggered, this, &MainWindow::findText);
         QMenu *edit_menu = menuBar()->addMenu(QStringLiteral("Правка"));
         QAction *undo_action = edit_menu->addAction(QStringLiteral("Отменить"));
@@ -388,6 +683,7 @@ public:
         add(edit_menu, QStringLiteral("Разделить контейнер перед текущим блоком"), QKeySequence(), &MainWindow::splitContainer);
         add(edit_menu, QStringLiteral("Удалить текущую секцию…"), QKeySequence(), &MainWindow::deleteSection);
         add(edit_menu, QStringLiteral("Убрать внешнюю секцию"), QKeySequence(), &MainWindow::unwrapSection);
+        add(edit_menu, QStringLiteral("Умно вложить выбранные секции"), QKeySequence(), &MainWindow::moveSectionSmart);
         QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
         auto *tree_action = view_menu->addAction(QStringLiteral("Структура книги"));
         tree_action->setCheckable(true);
@@ -397,6 +693,22 @@ public:
         description_action->setCheckable(true);
         description_action->setChecked(true);
         connect(description_action, &QAction::toggled, description_panel, &QWidget::setVisible);
+        auto *type_labels_action = view_menu->addAction(QStringLiteral("Метки типов блоков"));
+        type_labels_action->setCheckable(true);
+        type_labels_action->setChecked(true);
+        connect(type_labels_action, &QAction::toggled, this, [this](bool enabled) {
+            visual_editor_->setTypeLabelsEnabled(enabled);
+            QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+            settings.setValue(QStringLiteral("showTypeLabels"), enabled);
+        });
+        auto *fast_mode_action = view_menu->addAction(QStringLiteral("Быстрый режим"));
+        fast_mode_action->setCheckable(true);
+        fast_mode_action->setToolTip(QStringLiteral("Скрыть структурные направляющие и графические подсказки"));
+        connect(fast_mode_action, &QAction::toggled, this, [this](bool enabled) {
+            visual_editor_->setFastMode(enabled);
+            QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+            settings.setValue(QStringLiteral("fastMode"), enabled);
+        });
         view_menu->addSeparator();
         QAction *source_action = view_menu->addAction(QStringLiteral("Переключить Дизайн / Код"));
         source_action->setShortcut(QKeySequence(Qt::Key_F6));
@@ -405,10 +717,35 @@ public:
         QAction *commands_visibility = file_bar->toggleViewAction();
         commands_visibility->setText(QStringLiteral("Панель команд"));
         view_menu->addAction(commands_visibility);
+        QToolBar *edit_bar = addToolBar(QStringLiteral("Правка"));
+        edit_bar->setObjectName(QStringLiteral("editToolbar"));
+        edit_bar->setMovable(false);
+        edit_bar->setIconSize(QSize(24, 24));
+        edit_bar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        for (const auto &entry : QVector<QPair<QString, std::function<void()>>>{
+                 {QStringLiteral("Отменить"), [this] { undoText(); }},
+                 {QStringLiteral("Повторить"), [this] { redoText(); }},
+                 {QStringLiteral("Вырезать"), [this] { cutText(); }},
+                 {QStringLiteral("Копировать"), [this] { copyText(); }},
+                 {QStringLiteral("Вставить"), [this] { pasteText(); }}}) {
+            QAction *action = edit_bar->addAction(entry.first);
+            if (entry.first == QStringLiteral("Отменить")) action->setIcon(style()->standardIcon(QStyle::SP_ArrowBack));
+            else if (entry.first == QStringLiteral("Повторить")) action->setIcon(style()->standardIcon(QStyle::SP_ArrowForward));
+            else if (entry.first == QStringLiteral("Вырезать")) action->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+            else if (entry.first == QStringLiteral("Копировать")) action->setIcon(style()->standardIcon(QStyle::SP_FileIcon));
+            else if (entry.first == QStringLiteral("Вставить")) action->setIcon(style()->standardIcon(QStyle::SP_DialogOpenButton));
+            action->setToolTip(entry.first);
+            connect(action, &QAction::triggered, this, [run = entry.second] { run(); });
+        }
+        QAction *edit_visibility = edit_bar->toggleViewAction();
+        edit_visibility->setText(QStringLiteral("Панель правки"));
+        view_menu->addAction(edit_visibility);
         auto *status_visibility = view_menu->addAction(QStringLiteral("Строка состояния"));
         status_visibility->setCheckable(true);
         status_visibility->setChecked(true);
         connect(status_visibility, &QAction::toggled, this, [this](bool visible) { statusBar()->setVisible(visible); });
+        view_menu->addSeparator();
+        add(view_menu, QStringLiteral("Цвета и толщина линий…"), QKeySequence(), &MainWindow::editGuideStyle);
         connect(editor_, &QTextEdit::textChanged, this, [this] { dirty_ = true; });
         editor_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(editor_, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
@@ -427,6 +764,7 @@ public:
                 add_context(QStringLiteral("Курсив"), [this] { formatSelection("emphasis"); });
                 add_context(QStringLiteral("Ссылка…"), [this] { editLink(); });
                 add_context(QStringLiteral("Сноска…"), [this] { editFootnote(); });
+                add_context(QStringLiteral("Убрать ссылку"), [this] { removeLink(); });
                 add_context(QStringLiteral("Снять форматирование"), [this] { formatSelection("clear"); });
             }
             context->exec(editor_->mapToGlobal(point));
@@ -434,7 +772,11 @@ public:
         });
         connect(xml_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_source_) dirty_ = true; });
         connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
-            if (item) editor_->setTextCursor(QTextCursor(editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt())));
+            if (!item) return;
+            const QTextBlock block = editor_->document()->findBlockByLineNumber(item->data(0, Qt::UserRole).toInt());
+            if (!block.isValid()) return;
+            editor_->setTextCursor(QTextCursor(block));
+            editor_->ensureCursorVisible();
         });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Вставка"));
         add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
@@ -459,6 +801,31 @@ public:
         add(insert_menu, QStringLiteral("Добавить изображение секции…"), QKeySequence(), &MainWindow::addSectionImage);
         add(insert_menu, QStringLiteral("Добавить бинарный объект…"), QKeySequence(), &MainWindow::addBinaryObject);
 
+        QToolBar *insert_bar = addToolBar(QStringLiteral("Вставка"));
+        insert_bar->setObjectName(QStringLiteral("insertToolbar"));
+        insert_bar->setMovable(false);
+        insert_bar->setIconSize(QSize(24, 24));
+        insert_bar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        const QVector<QPair<QString, void (MainWindow::*)()>> insert_actions{
+            {QStringLiteral("Абзац"), &MainWindow::insertParagraph},
+            {QStringLiteral("Пустая строка"), &MainWindow::insertEmptyLine},
+            {QStringLiteral("Секция"), &MainWindow::makeSection},
+            {QStringLiteral("Таблица…"), &MainWindow::insertTable},
+            {QStringLiteral("Рисунок…"), &MainWindow::insertImageFile}};
+        for (const auto &entry : insert_actions) {
+            QAction *action = insert_bar->addAction(entry.first);
+            if (entry.first == QStringLiteral("Абзац")) action->setIcon(style()->standardIcon(QStyle::SP_FileIcon));
+            else if (entry.first == QStringLiteral("Пустая строка")) action->setIcon(style()->standardIcon(QStyle::SP_FileDialogNewFolder));
+            else if (entry.first == QStringLiteral("Секция")) action->setIcon(style()->standardIcon(QStyle::SP_DirIcon));
+            else if (entry.first == QStringLiteral("Таблица…")) action->setIcon(style()->standardIcon(QStyle::SP_FileDialogDetailedView));
+            else if (entry.first == QStringLiteral("Рисунок…")) action->setIcon(style()->standardIcon(QStyle::SP_DesktopIcon));
+            action->setToolTip(entry.first);
+            connect(action, &QAction::triggered, this, entry.second);
+        }
+        QAction *insert_visibility = insert_bar->toggleViewAction();
+        insert_visibility->setText(QStringLiteral("Панель вставки"));
+        view_menu->addAction(insert_visibility);
+
         QMenu *format_menu = menuBar()->addMenu(QStringLiteral("Стиль"));
         addFormatAction(format_menu, QStringLiteral("Полужирный"), QKeySequence::Bold, "strong");
         addFormatAction(format_menu, QStringLiteral("Курсив"), QKeySequence::Italic, "emphasis");
@@ -470,18 +837,78 @@ public:
         format_menu->addSeparator();
         add(format_menu, QStringLiteral("Ссылка…"), QKeySequence(Qt::CTRL | Qt::Key_L), &MainWindow::editLink);
         add(format_menu, QStringLiteral("Сноска…"), QKeySequence(Qt::CTRL | Qt::Key_W), &MainWindow::editFootnote);
+        add(format_menu, QStringLiteral("Убрать ссылку"), QKeySequence(), &MainWindow::removeLink);
         format_menu->addSeparator();
         addFormatAction(format_menu, QStringLiteral("Снять форматирование"), QKeySequence(), "clear");
         QToolBar *format_bar = addToolBar(QStringLiteral("Форматирование"));
+        format_bar->setObjectName(QStringLiteral("formatToolbar"));
         format_bar->setMovable(false);
+        format_bar->setIconSize(QSize(24, 24));
         addFormatAction(format_bar, QStringLiteral("Ж"), QKeySequence::Bold, "strong");
         addFormatAction(format_bar, QStringLiteral("К"), QKeySequence::Italic, "emphasis");
         addFormatAction(format_bar, QStringLiteral("Зачеркнуть"), QKeySequence(), "strikethrough");
         addFormatAction(format_bar, QStringLiteral("x²"), QKeySequence(), "sup");
         addFormatAction(format_bar, QStringLiteral("x₂"), QKeySequence(), "sub");
+        format_bar->addSeparator();
+        auto *normal_style = format_bar->addAction(QStringLiteral("Обычный"));
+        normal_style->setToolTip(QStringLiteral("Обычный абзац"));
+        connect(normal_style, &QAction::triggered, this, &MainWindow::makeParagraph);
+        auto *subtitle_style = format_bar->addAction(QStringLiteral("Подзаголовок"));
+        subtitle_style->setToolTip(QStringLiteral("Подзаголовок"));
+        connect(subtitle_style, &QAction::triggered, this, &MainWindow::makeSubtitle);
+        auto *author_style = format_bar->addAction(QStringLiteral("Автор"));
+        author_style->setToolTip(QStringLiteral("Авторский блок"));
+        connect(author_style, &QAction::triggered, this, &MainWindow::addTextAuthor);
+        format_bar->addSeparator();
+        auto *toolbar_link = format_bar->addAction(QStringLiteral("Ссылка"));
+        toolbar_link->setToolTip(QStringLiteral("Добавить ссылку"));
+        connect(toolbar_link, &QAction::triggered, this, &MainWindow::editLink);
+        auto *toolbar_note = format_bar->addAction(QStringLiteral("Сноска"));
+        toolbar_note->setToolTip(QStringLiteral("Добавить сноску"));
+        connect(toolbar_note, &QAction::triggered, this, &MainWindow::editFootnote);
+        auto *toolbar_remove_link = format_bar->addAction(QStringLiteral("Без ссылки"));
+        toolbar_remove_link->setToolTip(QStringLiteral("Убрать ссылку"));
+        connect(toolbar_remove_link, &QAction::triggered, this, &MainWindow::removeLink);
+        auto *toolbar_spell = format_bar->addAction(QStringLiteral("Орфография"));
+        toolbar_spell->setToolTip(QStringLiteral("Проверка орфографии"));
+        connect(toolbar_spell, &QAction::triggered, this, &MainWindow::checkSpelling);
         QAction *format_visibility = format_bar->toggleViewAction();
         format_visibility->setText(QStringLiteral("Панель форматирования"));
         view_menu->addAction(format_visibility);
+
+        QToolBar *links_bar = addToolBar(QStringLiteral("Ссылки"));
+        links_bar->setObjectName(QStringLiteral("linksToolbar"));
+        links_bar->setMovable(false);
+        auto *add_link = links_bar->addAction(QStringLiteral("Ссылка…"));
+        connect(add_link, &QAction::triggered, this, &MainWindow::editLink);
+        auto *add_note = links_bar->addAction(QStringLiteral("Сноска…"));
+        connect(add_note, &QAction::triggered, this, &MainWindow::editFootnote);
+        links_bar->addSeparator();
+        auto *follow_link = links_bar->addAction(QStringLiteral("Перейти к ссылке"));
+        connect(follow_link, &QAction::triggered, this, &MainWindow::gotoLinkTarget);
+        auto *remove_link = links_bar->addAction(QStringLiteral("Убрать ссылку"));
+        connect(remove_link, &QAction::triggered, this, &MainWindow::removeLink);
+        QAction *links_visibility = links_bar->toggleViewAction();
+        links_visibility->setText(QStringLiteral("Панель ссылок"));
+        view_menu->addAction(links_visibility);
+
+        QToolBar *tables_bar = addToolBar(QStringLiteral("Таблицы"));
+        tables_bar->setObjectName(QStringLiteral("tablesToolbar"));
+        tables_bar->setMovable(false);
+        auto *insert_table = tables_bar->addAction(QStringLiteral("Вставить таблицу…"));
+        connect(insert_table, &QAction::triggered, this, &MainWindow::insertTable);
+        tables_bar->addSeparator();
+        for (const auto &entry : QVector<QPair<QString, QString>>{
+                 {QStringLiteral("+ строка"), QStringLiteral("+ Строка")},
+                 {QStringLiteral("− строка"), QStringLiteral("− Строка")},
+                 {QStringLiteral("+ столбец"), QStringLiteral("+ Столбец")},
+                 {QStringLiteral("− столбец"), QStringLiteral("− Столбец")}}) {
+            QAction *action = tables_bar->addAction(entry.first);
+            connect(action, &QAction::triggered, this, [this, command = entry.second] { tableAction(command); });
+        }
+        QAction *tables_visibility = tables_bar->toggleViewAction();
+        tables_visibility->setText(QStringLiteral("Панель таблиц"));
+        view_menu->addAction(tables_visibility);
         QMenu *service_menu = menuBar()->addMenu(QStringLiteral("Сервис"));
         add(service_menu, QStringLiteral("Данные книги…"), QKeySequence(), &MainWindow::editBookInfo);
         add(service_menu, QStringLiteral("Назначить рисунку вложение…"), QKeySequence(), &MainWindow::chooseImageAttachment);
@@ -497,24 +924,60 @@ public:
         recent_files_ = settings.value(QStringLiteral("recentFiles")).toStringList();
         find_history_ = settings.value(QStringLiteral("findHistory")).toStringList();
         replace_history_ = settings.value(QStringLiteral("replaceHistory")).toStringList();
+        section_guide_color_ = settings.value(QStringLiteral("sectionGuideColor"), QColor(QStringLiteral("#009600"))).value<QColor>();
+        guide_width_ = qBound(1, settings.value(QStringLiteral("guideWidth"), 2).toInt(), 8);
+        const bool show_type_labels = settings.value(QStringLiteral("showTypeLabels"), true).toBool();
+        type_labels_action->setChecked(show_type_labels);
+        visual_editor_->setTypeLabelsEnabled(show_type_labels);
+        const bool fast_mode = settings.value(QStringLiteral("fastMode"), false).toBool();
+        fast_mode_action->setChecked(fast_mode);
+        visual_editor_->setFastMode(fast_mode);
+        for (auto it = container_guide_colors_.begin(); it != container_guide_colors_.end(); ++it) {
+            const QString key = QStringLiteral("guideColor/") + it.key();
+            it.value() = settings.value(key, it.value()).value<QColor>();
+        }
+        visual_editor_->setGuideStyle(section_guide_color_, container_guide_colors_, guide_width_);
         script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
+        QToolBar *scripts_bar = addToolBar(QStringLiteral("Скрипты"));
+        scripts_bar->setObjectName(QStringLiteral("scriptsToolbar"));
+        scripts_bar->setMovable(false);
+        auto *scripts_button = new QToolButton(scripts_bar);
+        scripts_button->setText(QStringLiteral("Скрипты"));
+        scripts_button->setPopupMode(QToolButton::InstantPopup);
+        scripts_button->setMenu(script_menu_);
+        scripts_bar->addWidget(scripts_button);
+        QAction *scripts_visibility = scripts_bar->toggleViewAction();
+        scripts_visibility->setText(QStringLiteral("Панель скриптов"));
+        view_menu->addAction(scripts_visibility);
         QMenu *help_menu = menuBar()->addMenu(QStringLiteral("Справка"));
         add(help_menu, QStringLiteral("Клавиши редактора…"), QKeySequence(Qt::Key_F1), &MainWindow::showKeyboardHelp);
         add(help_menu, QStringLiteral("О программе…"), QKeySequence(), &MainWindow::showAbout);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
+        dock->setObjectName(QStringLiteral("propertiesDock"));
         auto *tabs = new QTabWidget(dock);
         block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
         block_info_->setWordWrap(true);
         block_info_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        block_info_->setTextFormat(Qt::RichText);
         tabs->addTab(block_info_, QStringLiteral("Блок"));
-        book_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть её данные."), tabs);
+        auto *book_info_page = new QWidget(tabs);
+        auto *book_info_layout = new QVBoxLayout(book_info_page);
+        auto *edit_book_info = new QPushButton(QStringLiteral("Редактировать данные книги…"), book_info_page);
+        connect(edit_book_info, &QPushButton::clicked, this, &MainWindow::editBookInfo);
+        book_info_layout->addWidget(edit_book_info, 0, Qt::AlignLeft);
+        book_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть её данные."), book_info_page);
         auto *book_info = book_info_;
         book_info->setWordWrap(true);
         book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-        tabs->addTab(book_info, QStringLiteral("Книга"));
+        book_info->setTextFormat(Qt::RichText);
+        book_info_layout->addWidget(book_info);
+        book_info_layout->addStretch(1);
+        tabs->addTab(book_info_page, QStringLiteral("Книга"));
         connect(annotation_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         connect(history_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
+        connect(title_editor_, &QLineEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
+        connect(language_editor_, &QLineEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         property_tabs_ = tabs;
         table_page_ = new QWidget(tabs);
         auto *table_layout = new QVBoxLayout(table_page_);
@@ -537,6 +1000,7 @@ public:
             const auto &label = table_commands[i].first;
             const auto &command = table_commands[i].second;
             auto *button = new QPushButton(label, table_page_);
+            button->setMinimumHeight(28);
             table_actions->addWidget(button, i / 4, i % 4);
             connect(button, &QPushButton::clicked, this, [this, command] { tableAction(command); });
         }
@@ -547,19 +1011,33 @@ public:
         table_layout->addWidget(table_editor_);
         tabs->addTab(table_page_, QStringLiteral("Таблица"));
         connect(table_editor_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) { tableCellChanged(item); });
+        connect(table_editor_, &QTableWidget::currentCellChanged, this, [this](int, int, int, int) {
+            if (table_block_ < 0 || !editor_) return;
+            const QTextBlock block = editor_->document()->findBlockByNumber(table_block_);
+            if (!block.isValid()) return;
+            editor_->setTextCursor(QTextCursor(block));
+            editor_->ensureCursorVisible();
+        });
         dock->setWidget(tabs);
         dock->setAllowedAreas(Qt::TopDockWidgetArea | Qt::RightDockWidgetArea);
         dock->setMaximumHeight(190);
         addDockWidget(Qt::TopDockWidgetArea, dock);
+        if (settings.contains(QStringLiteral("windowGeometry"))) restoreGeometry(settings.value(QStringLiteral("windowGeometry")).toByteArray());
+        if (settings.contains(QStringLiteral("windowState"))) restoreState(settings.value(QStringLiteral("windowState")).toByteArray());
+        if (settings.contains(QStringLiteral("pageSplitter"))) page_splitter_->restoreState(settings.value(QStringLiteral("pageSplitter")).toByteArray());
+        if (settings.contains(QStringLiteral("mainSplitter"))) main_splitter_->restoreState(settings.value(QStringLiteral("mainSplitter")).toByteArray());
         statusBar()->showMessage(QStringLiteral("Готово"));
+        mode_indicator_ = new QLabel(QStringLiteral("Дизайн"), this);
+        mode_indicator_->setMinimumWidth(72);
+        mode_indicator_->setAlignment(Qt::AlignCenter);
+        mode_indicator_->setStyleSheet(QStringLiteral("color: #555555; padding: 0 6px; border-left: 1px solid #b0b0b0;"));
+        statusBar()->addPermanentWidget(mode_indicator_);
         connect(editor_, &QTextEdit::cursorPositionChanged, this, [this] {
             const auto cursor = editor_->textCursor();
             const auto info = cursor.blockNumber() < block_info_data_.size() ? block_info_data_.at(cursor.blockNumber()).toObject() : QJsonObject();
             statusBar()->showMessage(QStringLiteral("Блок %1 · позиция %2")
                 .arg(cursor.blockNumber() + 1).arg(cursor.positionInBlock() + 1));
-            block_info_->setText(QStringLiteral("Тип: %1\nУровень: %2\nСимволов: %3\n\n%4")
-                .arg(info.value("kind").toString(QStringLiteral("Текст")))
-                .arg(info.value("depth").toInt()).arg(cursor.block().text().size()).arg(cursor.block().text().left(300)));
+            updateBlockProperties(cursor, info);
             if (info.value("kind").toString() == QStringLiteral("Таблица")) {
                 table_block_ = cursor.blockNumber();
                 refreshTableEditor();
@@ -567,12 +1045,19 @@ public:
                 table_block_ = -1;
                 if (property_tabs_->currentWidget() == table_page_) property_tabs_->setCurrentWidget(block_info_);
             }
+            syncTreeToEditor();
         });
     }
 
 protected:
     void closeEvent(QCloseEvent *event) override {
-        event->setAccepted(maybeSave());
+        if (!maybeSave()) { event->ignore(); return; }
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
+        settings.setValue(QStringLiteral("windowState"), saveState());
+        settings.setValue(QStringLiteral("pageSplitter"), page_splitter_->saveState());
+        settings.setValue(QStringLiteral("mainSplitter"), main_splitter_->saveState());
+        event->accept();
     }
 
 private:
@@ -589,6 +1074,64 @@ private:
         QMessageBox::about(this, QStringLiteral("О программе"),
             QStringLiteral("<b>FB2 Rust — Qt 6</b><br>Редактор книг FictionBook 2.0.<br><br>"
                            "Миграционный прототип. Часть команд классического FictionBook Editor ещё переносится."));
+    }
+
+    void editGuideStyle() {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Линии структуры книги"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout;
+        layout->addLayout(form);
+        QHash<QString, QColor> colors = container_guide_colors_;
+        QColor section = section_guide_color_;
+        auto add_color = [&dialog, form](const QString &label, QColor *color) {
+            auto *button = new QPushButton(QString(), &dialog);
+            auto update_label = [button, color, label] {
+                button->setText(QStringLiteral("%1  %2").arg(label, color->name().toUpper()));
+                button->setStyleSheet(QStringLiteral("text-align:left; padding:4px 8px; border-left:8px solid %1;").arg(color->name()));
+            };
+            update_label();
+            QObject::connect(button, &QPushButton::clicked, &dialog, [color, update_label, label, &dialog] {
+                const QColor selected = QColorDialog::getColor(*color, &dialog, label);
+                if (!selected.isValid()) return;
+                *color = selected;
+                update_label();
+            });
+            form->addRow(label, button);
+        };
+        add_color(QStringLiteral("Секция"), &section);
+        const QHash<QString, QString> labels{
+            {QStringLiteral("cite"), QStringLiteral("Цитата")},
+            {QStringLiteral("epigraph"), QStringLiteral("Эпиграф")},
+            {QStringLiteral("poem"), QStringLiteral("Стихи")},
+            {QStringLiteral("stanza"), QStringLiteral("Строфа")},
+            {QStringLiteral("annotation"), QStringLiteral("Аннотация")},
+            {QStringLiteral("history"), QStringLiteral("История")},
+            {QStringLiteral("table"), QStringLiteral("Таблица")}};
+        const QStringList color_order{QStringLiteral("cite"), QStringLiteral("epigraph"), QStringLiteral("poem"),
+            QStringLiteral("stanza"), QStringLiteral("annotation"), QStringLiteral("history"), QStringLiteral("table")};
+        for (const QString &key : color_order) add_color(labels.value(key), &colors[key]);
+        auto *width = new QSpinBox(&dialog);
+        width->setRange(1, 8);
+        width->setSuffix(QStringLiteral(" px"));
+        width->setValue(guide_width_);
+        form->addRow(QStringLiteral("Толщина линий"), width);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+        for (auto *button : buttons->buttons()) button->setMinimumHeight(30);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        dialog.resize(420, 360);
+        if (dialog.exec() != QDialog::Accepted) return;
+        section_guide_color_ = section;
+        container_guide_colors_ = colors;
+        guide_width_ = width->value();
+        visual_editor_->setGuideStyle(section_guide_color_, container_guide_colors_, guide_width_);
+        QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
+        settings.setValue(QStringLiteral("sectionGuideColor"), section_guide_color_);
+        settings.setValue(QStringLiteral("guideWidth"), guide_width_);
+        for (auto it = container_guide_colors_.cbegin(); it != container_guide_colors_.cend(); ++it)
+            settings.setValue(QStringLiteral("guideColor/") + it.key(), it.value());
     }
 
     bool maybeSave() {
@@ -615,6 +1158,7 @@ private:
             loading_source_ = false;
             source_mode_ = true;
             editor_stack_->setCurrentWidget(xml_editor_);
+            if (mode_indicator_) mode_indicator_->setText(QStringLiteral("XML"));
             statusBar()->showMessage(QStringLiteral("Режим исходного XML · F6 возвращает в редактор"), 4000);
             return;
         }
@@ -630,6 +1174,7 @@ private:
         loading_source_ = false;
         source_mode_ = false;
         editor_stack_->setCurrentWidget(editor_);
+        if (mode_indicator_) mode_indicator_->setText(QStringLiteral("Дизайн"));
         rebuildTree();
         refreshBlockInfo();
         updateBookInfo();
@@ -677,12 +1222,67 @@ private:
         if (!formatted) { statusBar()->showMessage(QStringLiteral("Форматирование этого блока недоступно"), 3500); return; }
         xml_ = QString::fromUtf8(formatted);
         fb2_rust_string_free(formatted);
+        const int cursor_position = cursor.position();
+        const int anchor_position = cursor.anchor();
+        const QByteArray updated = xml_.toUtf8();
+        char *rendered = fb2_rust_render(updated.constData());
+        if (rendered) {
+            loading_source_ = true;
+            editor_->setPlainText(QString::fromUtf8(rendered));
+            loading_source_ = false;
+            fb2_rust_string_free(rendered);
+            refreshBlockInfo();
+            QTextCursor restored(editor_->document());
+            const int maximum = qMax(0, editor_->document()->characterCount() - 1);
+            restored.setPosition(qBound(0, anchor_position, maximum));
+            restored.setPosition(qBound(0, cursor_position, maximum), QTextCursor::KeepAnchor);
+            editor_->setTextCursor(restored);
+        }
         dirty_ = true;
         statusBar()->showMessage(QStringLiteral("Форматирование применено · не забудьте сохранить"), 3500);
     }
 
     void editLink() { showLinkDialog(false); }
     void editFootnote() { showLinkDialog(true); }
+
+    void removeLink() {
+        if (source_mode_ || xml_.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для работы со ссылками"), 3500);
+            return;
+        }
+        QTextCursor cursor = editor_->textCursor();
+        if (!cursor.hasSelection()) cursor.select(QTextCursor::WordUnderCursor);
+        if (!cursor.hasSelection() || cursor.blockNumber() != editor_->document()->findBlock(cursor.selectionEnd()).blockNumber()) {
+            statusBar()->showMessage(QStringLiteral("Выделите фрагмент ссылки внутри одного абзаца"), 3500);
+            return;
+        }
+        const QTextBlock block = cursor.block();
+        const int start_chars = cursor.selectionStart() - block.position();
+        const int end_chars = cursor.selectionEnd() - block.position();
+        const QString block_text = block.text();
+        const size_t start = static_cast<size_t>(block_text.left(start_chars).toUtf8().size());
+        const size_t end = static_cast<size_t>(block_text.left(end_chars).toUtf8().size());
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray current_text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), current_text.constData());
+        if (!synced) { statusBar()->showMessage(QStringLiteral("Не удалось синхронизировать текст книги"), 3500); return; }
+        char *existing = fb2_rust_link_data(synced, static_cast<size_t>(block.blockNumber()), start, end);
+        if (!existing) {
+            fb2_rust_string_free(synced);
+            statusBar()->showMessage(QStringLiteral("На выделенном тексте нет ссылки"), 3000);
+            return;
+        }
+        fb2_rust_string_free(existing);
+        static const char empty_href[] = "";
+        char *updated = fb2_rust_set_link(synced, static_cast<size_t>(block.blockNumber()), start, end, empty_href, false);
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Не удалось убрать ссылку"), 3000); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        refreshBlockInfo();
+        statusBar()->showMessage(QStringLiteral("Ссылка удалена · сохраните книгу"), 3500);
+    }
 
     void gotoLinkTarget() {
         if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для перехода по ссылке"), 3500); return; }
@@ -1099,6 +1699,12 @@ private:
         statusBar()->showMessage(QStringLiteral("Тип абзаца изменён · сохраните книгу"), 3500);
     }
 
+    void moveSectionSmart() {
+        moveSection(true);
+        if (!dirty_) return;
+        statusBar()->showMessage(QStringLiteral("Smart Move: секции вложены в конец предыдущего раздела · сохраните книгу"), 4000);
+    }
+
     void moveSection(bool inward) {
         if (dirty_) {
             statusBar()->showMessage(QStringLiteral("Сохраните изменения перед перемещением секции"), 3500);
@@ -1108,8 +1714,11 @@ private:
         if (selected.isEmpty() && tree_->currentItem()) selected << tree_->currentItem();
         if (selected.isEmpty()) { statusBar()->showMessage(QStringLiteral("Выберите секции в дереве"), 3000); return; }
         QVector<int> blocks;
-        QStringList titles;
-        for (auto *item : selected) { blocks << item->data(0, Qt::UserRole).toInt(); titles << item->text(0); }
+        QSet<int> section_ids;
+        for (auto *item : selected) {
+            blocks << item->data(0, Qt::UserRole).toInt();
+            section_ids.insert(item->data(0, Qt::UserRole + 2).toInt());
+        }
         std::sort(blocks.begin(), blocks.end());
         if (!inward) std::reverse(blocks.begin(), blocks.end());
         QString candidate = xml_;
@@ -1126,9 +1735,8 @@ private:
         xml_ = candidate;
         dirty_ = true;
         rebuildTree();
-        for (QTreeWidgetItemIterator it(tree_); *it; ++it) {
-            if (titles.contains((*it)->text(0))) (*it)->setSelected(true);
-        }
+        for (QTreeWidgetItemIterator it(tree_); *it; ++it)
+            if (section_ids.contains((*it)->data(0, Qt::UserRole + 2).toInt())) (*it)->setSelected(true);
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Вложенность выбранных секций изменена · сохраните книгу"), 3500);
     }
@@ -1158,6 +1766,7 @@ private:
         fb2_rust_string_free(rendered);
         source_mode_ = false;
         editor_stack_->setCurrentWidget(editor_);
+        if (mode_indicator_) mode_indicator_->setText(QStringLiteral("Дизайн"));
         rebuildTree();
         refreshBlockInfo();
         updateBookInfo();
@@ -1213,6 +1822,7 @@ private:
         fb2_rust_string_free(rendered);
         source_mode_ = false;
         editor_stack_->setCurrentWidget(editor_);
+        if (mode_indicator_) mode_indicator_->setText(QStringLiteral("Дизайн"));
         path_.clear();
         rebuildTree();
         refreshBlockInfo();
@@ -1245,12 +1855,18 @@ private:
         const QByteArray xml_bytes = base_xml.toUtf8();
         const QString annotation_text = annotation_editor_->toPlainText();
         const QString history_text = history_editor_->toPlainText();
+        const QString title_text = title_editor_->text();
+        const QString language_text = language_editor_->text();
         const QByteArray annotation_bytes = annotation_text.toUtf8();
         const QByteArray history_bytes = history_text.toUtf8();
+        const QByteArray title_bytes = title_text.toUtf8();
+        const QByteArray language_bytes = language_text.toUtf8();
+        const char *title_arg = title_text == original_title_ ? nullptr : title_bytes.constData();
+        const char *language_arg = language_text == original_language_ ? nullptr : language_bytes.constData();
         const char *annotation_arg = annotation_text == original_annotation_ ? nullptr : annotation_bytes.constData();
         const char *history_arg = history_text == original_history_ ? nullptr : history_bytes.constData();
-        char *with_metadata = fb2_rust_set_metadata(xml_bytes.constData(), nullptr, nullptr, annotation_arg, history_arg);
-        if (!with_metadata) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Не удалось обновить аннотацию или историю.")); return; }
+        char *with_metadata = fb2_rust_set_metadata(xml_bytes.constData(), title_arg, language_arg, annotation_arg, history_arg);
+        if (!with_metadata) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Не удалось обновить данные книги.")); return; }
         char *updated = with_metadata;
         if (!source_mode_) {
             const QByteArray text_bytes = editor_->toPlainText().toUtf8();
@@ -1542,6 +2158,7 @@ private:
         QPushButton *all = nullptr;
         if (with_replace) { replace = new QPushButton(QStringLiteral("Заменить"), &dialog); all = new QPushButton(QStringLiteral("Заменить всё"), &dialog); }
         auto *close = new QPushButton(QStringLiteral("Закрыть"), &dialog);
+        for (auto *button : {next, previous, replace, all, close}) if (button) button->setMinimumHeight(30);
         buttons->addWidget(next); buttons->addWidget(previous);
         if (replace) buttons->addWidget(replace);
         if (all) buttons->addWidget(all);
@@ -1607,12 +2224,51 @@ private:
         if (!raw) { book_info_->setText(QStringLiteral("Нет данных книги.")); return; }
         const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
         fb2_rust_string_free(raw);
-        QStringList authors;
-        for (const auto &author : info.value("authors").toArray()) authors << author.toString();
-        QStringList genres;
-        for (const auto &genre : info.value("genres").toArray()) genres << genre.toString();
-        book_info_->setText(QStringLiteral("Заглавие: %1\n\nАвторы: %2\n\nЖанры: %3\n\nЯзык: %4")
-            .arg(info.value("title").toString(), authors.join(QStringLiteral("; ")), genres.join(QStringLiteral(", ")), info.value("language").toString()));
+        const QStringList group_ids{QStringLiteral("title-info"), QStringLiteral("src-title-info"),
+            QStringLiteral("document-info"), QStringLiteral("publish-info")};
+        const QStringList headings{QStringLiteral("Книга"), QStringLiteral("Оригинал"),
+            QStringLiteral("Документ"), QStringLiteral("Издание")};
+        QString html = QStringLiteral("<div style='font-family:Tahoma; font-size:8pt; color:#303030'>");
+        bool has_fields = false;
+        for (int group_index = 0; group_index < group_ids.size(); ++group_index) {
+            QStringList rows;
+            for (const auto &entry : info.value(QStringLiteral("fields")).toArray()) {
+                const auto field = entry.toObject();
+                if (field.value(QStringLiteral("group")).toString() != group_ids[group_index]) continue;
+                const QString label = field.value(QStringLiteral("label")).toString().toHtmlEscaped();
+                const QString value = field.value(QStringLiteral("value")).toString().toHtmlEscaped();
+                rows << QStringLiteral("<b>%1:</b> %2").arg(label, value.isEmpty() ? QStringLiteral("—") : value);
+            }
+            if (rows.isEmpty()) continue;
+            has_fields = true;
+            html += QStringLiteral("<p style='margin:5px 0 2px; color:#2c6b7b'><b>%1</b></p>").arg(headings[group_index]);
+            html += rows.join(QStringLiteral("<br>"));
+            html += QStringLiteral("<br>");
+        }
+        if (!has_fields) html += QStringLiteral("Нет данных книги.");
+        html += QStringLiteral("</div>");
+        book_info_->setText(html);
+    }
+    void updateBlockProperties(const QTextCursor &cursor, const QJsonObject &info) {
+        const QString kind = info.value(QStringLiteral("kind")).toString(QStringLiteral("Текст"));
+        QString html = QStringLiteral("<div style='font-family:Tahoma; font-size:8pt; color:#303030'>");
+        html += QStringLiteral("<p style='margin:0 0 5px; color:#2c6b7b'><b>%1</b></p>").arg(kind.toHtmlEscaped());
+        html += QStringLiteral("<b>Уровень:</b> %1<br><b>Символов:</b> %2")
+            .arg(info.value(QStringLiteral("depth")).toInt()).arg(cursor.block().text().size());
+        if (kind == QStringLiteral("Таблица")) {
+            const auto table = info.value(QStringLiteral("tableData")).toObject();
+            html += QStringLiteral("<br><b>Размер:</b> %1 × %2")
+                .arg(table.value(QStringLiteral("rows")).toInt()).arg(table.value(QStringLiteral("columns")).toInt());
+        } else if (!info.value(QStringLiteral("images")).toArray().isEmpty()) {
+            QStringList refs;
+            for (const auto &ref : info.value(QStringLiteral("images")).toArray()) refs << ref.toString().toHtmlEscaped();
+            html += QStringLiteral("<br><b>Изображения:</b> %1").arg(refs.join(QStringLiteral(", ")));
+        }
+        const QString preview = cursor.block().text().left(300).toHtmlEscaped();
+        if (!preview.isEmpty() && kind != QStringLiteral("Таблица"))
+            html += QStringLiteral("<p style='margin:6px 0 0'>%1</p>").arg(preview);
+        html += QStringLiteral("</div>");
+        block_info_->setText(html);
     }
     void refreshDescriptionFields() {
         const QByteArray source = xml_.toUtf8();
@@ -1621,8 +2277,18 @@ private:
         const auto info = QJsonDocument::fromJson(QByteArray(raw)).object();
         fb2_rust_string_free(raw);
         loading_fields_ = true;
+        original_title_ = info.value("title").toString();
+        original_language_ = info.value("language").toString();
         original_annotation_ = info.value("annotation").toString();
         original_history_ = info.value("history").toString();
+        title_editor_->setText(original_title_);
+        language_editor_->setText(original_language_);
+        QStringList authors;
+        for (const auto &author : info.value("authors").toArray()) authors << author.toString();
+        QStringList genres;
+        for (const auto &genre : info.value("genres").toArray()) genres << genre.toString();
+        authors_editor_->setText(authors.join(QStringLiteral(", ")));
+        genres_editor_->setText(genres.join(QStringLiteral(", ")));
         annotation_editor_->setPlainText(original_annotation_);
         history_editor_->setPlainText(original_history_);
         loading_fields_ = false;
@@ -1663,6 +2329,7 @@ private:
         }
         layout->addWidget(tabs);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+        for (auto *button : buttons->buttons()) button->setMinimumHeight(30);
         layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -2323,6 +2990,9 @@ private:
         auto *rename = new QPushButton(QStringLiteral("Переименовать ID…"), &dialog);
         auto *remove = new QPushButton(QStringLiteral("Удалить неиспользуемое…"), &dialog);
         auto *close = new QPushButton(QStringLiteral("Закрыть"), &dialog);
+        rename->setMinimumHeight(30);
+        remove->setMinimumHeight(30);
+        close->setMinimumHeight(30);
         buttons->addWidget(rename); buttons->addWidget(remove); buttons->addStretch(); buttons->addWidget(close);
         layout->addLayout(buttons);
         connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
@@ -2422,7 +3092,10 @@ private:
             const int depth = qBound(1, object.value("depth").toInt(), 64);
             auto *item = new QTreeWidgetItem;
             item->setText(0, object.value("title").toString().trimmed());
+            item->setIcon(0, style()->standardIcon(QStyle::SP_DirClosedIcon));
             item->setData(0, Qt::UserRole, object.value("index").toInt());
+            item->setData(0, Qt::UserRole + 1, depth);
+            item->setData(0, Qt::UserRole + 2, object.value("sectionId").toInt());
             if (depth == 1) tree_->addTopLevelItem(item);
             else if (levels.size() >= depth - 1 && levels[depth - 2]) levels[depth - 2]->addChild(item);
             else tree_->addTopLevelItem(item);
@@ -2430,6 +3103,7 @@ private:
             levels[depth - 1] = item;
             for (int i = depth; i < levels.size(); ++i) levels[i] = nullptr;
         }
+        tree_->expandAll();
     }
 
     void selectTreeBlock(int block) {
@@ -2441,11 +3115,52 @@ private:
         }
     }
 
+    void syncTreeToEditor() {
+        if (!tree_ || block_info_data_.isEmpty()) return;
+        if (tree_->selectedItems().size() > 1) return;
+        const int block = editor_->textCursor().blockNumber();
+        if (block < 0 || block >= block_info_data_.size()) return;
+        const int depth = block_info_data_.at(block).toObject().value(QStringLiteral("depth")).toInt();
+        QTreeWidgetItem *match = nullptr;
+        int match_block = -1;
+        int match_depth = -1;
+        for (QTreeWidgetItemIterator it(tree_); *it; ++it) {
+            const int item_block = (*it)->data(0, Qt::UserRole).toInt();
+            const int item_depth = (*it)->data(0, Qt::UserRole + 1).toInt();
+            if (item_block > block || item_depth > depth) continue;
+            if (item_block > match_block || (item_block == match_block && item_depth > match_depth)) {
+                match = *it;
+                match_block = item_block;
+                match_depth = item_depth;
+            }
+        }
+        if (match && tree_->currentItem() != match) {
+            const QSignalBlocker blocker(tree_);
+            tree_->clearSelection();
+            tree_->setCurrentItem(match);
+            match->setSelected(true);
+            tree_->scrollToItem(match, QAbstractItemView::PositionAtCenter);
+        } else if (!match && tree_->currentItem()) {
+            const QSignalBlocker blocker(tree_);
+            tree_->clearSelection();
+            tree_->setCurrentItem(nullptr);
+        }
+    }
+
     void refreshBlockInfo() {
         const QByteArray source = xml_.toUtf8();
         char *raw = fb2_rust_block_info(source.constData());
         block_info_data_ = raw ? QJsonDocument::fromJson(QByteArray(raw)).array() : QJsonArray();
         if (raw) fb2_rust_string_free(raw);
+        for (int i = 0; i < block_info_data_.size(); ++i) {
+            auto info = block_info_data_.at(i).toObject();
+            if (info.value(QStringLiteral("kind")).toString() != QStringLiteral("Таблица")) continue;
+            char *raw_table = fb2_rust_table_data(source.constData(), static_cast<size_t>(i));
+            if (!raw_table) continue;
+            info.insert(QStringLiteral("tableData"), QJsonDocument::fromJson(QByteArray(raw_table)).object());
+            fb2_rust_string_free(raw_table);
+            block_info_data_.replace(i, info);
+        }
         if (visual_editor_) visual_editor_->setBlockInfo(block_info_data_);
         QTextBlock block = editor_->document()->begin();
         int index = 0;
@@ -2463,40 +3178,120 @@ private:
             if (info.value("heading").toBool()) {
                 block_format.setAlignment(Qt::AlignCenter);
                 block_format.setTextIndent(0.0);
+                block_format.setLeftMargin(block_format.leftMargin() + 4.0);
+                block_format.setRightMargin(block_format.rightMargin() + 4.0);
                 block_format.setBackground(QColor(QStringLiteral("#009600")));
                 character_format.setFontWeight(QFont::Bold);
-                character_format.setFontPointSize(kind == QStringLiteral("Заголовок") ? 15 : 13);
+                character_format.setFontPointSize(15.6);
                 character_format.setForeground(QColor(Qt::white));
             } else if (kind == QStringLiteral("Цитата")) {
-                block_format.setLeftMargin(block_format.leftMargin() + 36.0);
-                block_format.setRightMargin(36.0);
+                block_format.setLeftMargin(block_format.leftMargin() + 24.0);
+                block_format.setRightMargin(24.0);
                 character_format.setForeground(QColor(QStringLiteral("#b46400")));
             } else if (kind == QStringLiteral("Эпиграф")) {
                 block_format.setLeftMargin(block_format.leftMargin() + 96.0);
+                character_format.setFontPointSize(9.6);
                 character_format.setForeground(QColor(QStringLiteral("#0000f0")));
             } else if (kind == QStringLiteral("Подзаголовок")) {
                 block_format.setAlignment(Qt::AlignCenter);
                 block_format.setTextIndent(0.0);
                 character_format.setFontWeight(QFont::Bold);
-                character_format.setForeground(QColor(QStringLiteral("#76519a")));
             } else if (kind == QStringLiteral("Автор")) {
-                block_format.setLeftMargin(block_format.leftMargin() + 48.0);
+                block_format.setLeftMargin(block_format.leftMargin() + 36.0);
                 block_format.setTextIndent(0.0);
                 character_format.setForeground(QColor(QStringLiteral("#c04040")));
             } else if (kind == QStringLiteral("Стих")) {
                 block_format.setAlignment(Qt::AlignLeft);
                 block_format.setBottomMargin(0.0);
+                block_format.setTextIndent(36.0);
             } else if (kind == QStringLiteral("Таблица")) {
                 block_format.setTextIndent(0.0);
-                character_format.setForeground(QColor(QStringLiteral("#875f31")));
+                const auto table = info.value(QStringLiteral("tableData")).toObject();
+                const int rows = table.value(QStringLiteral("rows")).toInt();
+                if (rows > 0) {
+                    block_format.setNonBreakableLines(true);
+                    block_format.setLineHeight(rows * 30.0, QTextBlockFormat::FixedHeight);
+                    block_format.setTopMargin(6.0);
+                    block_format.setBottomMargin(6.0);
+                }
+                character_format.setFontPointSize(1.0);
+                character_format.setForeground(QColor(0, 0, 0, 0));
             } else if (kind == QStringLiteral("Рисунок")) {
                 block_format.setAlignment(Qt::AlignCenter);
                 block_format.setTextIndent(0.0);
                 character_format.setForeground(QColor(QStringLiteral("#476c86")));
+            } else if (kind == QStringLiteral("Интервал")) {
+                block_format.setTextIndent(0.0);
+                block_format.setTopMargin(1.0);
+                block_format.setBottomMargin(1.0);
+            }
+            if (!info.value("heading").toBool() && kind != QStringLiteral("Таблица")
+                && kind != QStringLiteral("Рисунок") && kind != QStringLiteral("Автор")) {
+                for (const auto &container_value : info.value(QStringLiteral("containers")).toArray()) {
+                    const QString container = container_value.toObject().value(QStringLiteral("kind")).toString();
+                    if (container == QStringLiteral("cite")) character_format.setForeground(QColor(QStringLiteral("#b46400")));
+                    else if (container == QStringLiteral("epigraph")) character_format.setForeground(QColor(QStringLiteral("#0000f0")));
+                    else if (container == QStringLiteral("annotation")) character_format.setForeground(QColor(QStringLiteral("#2c6b7b")));
+                    else if (container == QStringLiteral("history")) character_format.setForeground(QColor(QStringLiteral("#ff1515")));
+                }
             }
             block_cursor.setBlockFormat(block_format);
             block_cursor.select(QTextCursor::BlockUnderCursor);
+            QTextCharFormat base_character_format;
+            base_character_format.setFontFamily(QStringLiteral("Verdana"));
+            base_character_format.setFontPointSize(12.0);
+            base_character_format.setFontWeight(QFont::Normal);
+            base_character_format.setFontItalic(false);
+            base_character_format.setFontUnderline(false);
+            base_character_format.setFontStrikeOut(false);
+            base_character_format.setVerticalAlignment(QTextCharFormat::AlignNormal);
+            base_character_format.setForeground(QColor(Qt::black));
+            base_character_format.setBackground(Qt::transparent);
+            block_cursor.mergeCharFormat(base_character_format);
             block_cursor.mergeCharFormat(character_format);
+            // Apply the original FB2 inline markup to the Qt page. Rust exports
+            // UTF-16 offsets so QTextCursor sees the same character ranges.
+            const auto marks = info.value("marks").toArray();
+            const int block_start = block.position();
+            for (const auto &mark_value : marks) {
+                const auto mark = mark_value.toObject();
+                const int start = mark.value("start").toInt();
+                const int end = mark.value("end").toInt();
+                if (start < 0 || end <= start || end > block.length() - 1) continue;
+                QTextCharFormat inline_format;
+                const QString tag = mark.value("tag").toString();
+                if (tag == QStringLiteral("strong")) {
+                    inline_format.setFontWeight(QFont::Bold);
+                } else if (tag == QStringLiteral("emphasis")) {
+                    inline_format.setFontItalic(true);
+                } else if (tag == QStringLiteral("underline")) {
+                    inline_format.setFontUnderline(true);
+                } else if (tag == QStringLiteral("strikethrough")) {
+                    inline_format.setFontStrikeOut(true);
+                } else if (tag == QStringLiteral("sup")) {
+                    inline_format.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+                    inline_format.setFontPointSize(8.0);
+                } else if (tag == QStringLiteral("sub")) {
+                    inline_format.setVerticalAlignment(QTextCharFormat::AlignSubScript);
+                    inline_format.setFontPointSize(8.0);
+                } else if (tag == QStringLiteral("code")) {
+                    inline_format.setFontFamily(QStringLiteral("Consolas"));
+                    inline_format.setBackground(QColor(QStringLiteral("#eeeeee")));
+                } else if (tag == QStringLiteral("a")) {
+                    inline_format.setForeground(QColor(QStringLiteral("#0000ee")));
+                    inline_format.setFontUnderline(true);
+                    if (mark.value("note").toBool()) {
+                        inline_format.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
+                        inline_format.setFontPointSize(9.0);
+                    }
+                } else {
+                    continue;
+                }
+                QTextCursor inline_cursor(editor_->document());
+                inline_cursor.setPosition(block_start + start);
+                inline_cursor.setPosition(block_start + end, QTextCursor::KeepAnchor);
+                inline_cursor.mergeCharFormat(inline_format);
+            }
             const auto refs = info.value("images").toArray();
             if (!refs.isEmpty()) {
                 const QByteArray source = xml_.toUtf8();
@@ -2515,9 +3310,6 @@ private:
                     editor_->document()->addResource(QTextDocument::ImageResource, QUrl(resource_name), image);
                     QTextImageFormat image_format;
                     image_format.setName(resource_name);
-                    const qreal width = qMin<qreal>(image.width(), 420.0);
-                    image_format.setWidth(width);
-                    image_format.setHeight(image.height() * width / image.width());
                     if (kind == QStringLiteral("Рисунок") && !block.text().contains(QChar::ObjectReplacementCharacter)) {
                         block_cursor.select(QTextCursor::BlockUnderCursor);
                         block_cursor.removeSelectedText();
@@ -2536,6 +3328,10 @@ private:
             block = block.next();
             ++index;
         }
+        const QTextCursor current_cursor = editor_->textCursor();
+        if (current_cursor.blockNumber() >= 0 && current_cursor.blockNumber() < block_info_data_.size())
+            updateBlockProperties(current_cursor, block_info_data_.at(current_cursor.blockNumber()).toObject());
+        syncTreeToEditor();
     }
 
     void updateTablePlaceholder(const QString &label) {
@@ -2600,6 +3396,7 @@ private:
         dirty_ = true;
         const auto info = tableInfo();
         updateTablePlaceholder(info.value("label").toString());
+        refreshBlockInfo();
     }
 
     void tableAction(const QString &command) {
@@ -2625,6 +3422,8 @@ private:
     QTextEdit *editor_ = nullptr;
     QPlainTextEdit *xml_editor_ = nullptr;
     QStackedWidget *editor_stack_ = nullptr;
+    QSplitter *page_splitter_ = nullptr;
+    QSplitter *main_splitter_ = nullptr;
     QString path_;
     QString xml_;
     QString charset_ = QStringLiteral("UTF-8");
@@ -2636,7 +3435,12 @@ private:
     QStringList replace_history_;
     QLabel *block_info_ = nullptr;
     QLabel *book_info_ = nullptr;
+    QLabel *mode_indicator_ = nullptr;
     QJsonArray block_info_data_;
+    QLineEdit *title_editor_ = nullptr;
+    QLineEdit *language_editor_ = nullptr;
+    QLineEdit *authors_editor_ = nullptr;
+    QLineEdit *genres_editor_ = nullptr;
     QPlainTextEdit *annotation_editor_ = nullptr;
     QPlainTextEdit *history_editor_ = nullptr;
     QTabWidget *property_tabs_ = nullptr;
@@ -2649,8 +3453,19 @@ private:
     QWidget *table_page_ = nullptr;
     QTableWidget *table_editor_ = nullptr;
     int table_block_ = -1;
+    QString original_title_;
+    QString original_language_;
     QString original_annotation_;
     QString original_history_;
+    QColor section_guide_color_{QStringLiteral("#009600")};
+    QHash<QString, QColor> container_guide_colors_{{QStringLiteral("cite"), QColor(QStringLiteral("#b46400"))},
+        {QStringLiteral("epigraph"), QColor(QStringLiteral("#0000f0"))},
+        {QStringLiteral("poem"), QColor(QStringLiteral("#202020"))},
+        {QStringLiteral("stanza"), QColor(QStringLiteral("#ff1493"))},
+        {QStringLiteral("annotation"), QColor(QStringLiteral("#2c6b7b"))},
+        {QStringLiteral("history"), QColor(QStringLiteral("#ff1515"))},
+        {QStringLiteral("table"), QColor(QStringLiteral("#008080"))}};
+    int guide_width_ = 2;
     bool loading_fields_ = false;
     bool loading_source_ = false;
     bool source_mode_ = false;
