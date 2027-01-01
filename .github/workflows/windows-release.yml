@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +50,7 @@ jobs:
 
       - name: Upload Rust build log
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: rust-build-log
           path: rust-build.log
@@ -74,7 +74,7 @@ jobs:
 
       - name: Upload Qt build log
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: qt-build-log
           path: qt-build.log
@@ -132,14 +132,14 @@ jobs:
 
       - name: Upload installer build log
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: installer-build-log
           path: installer-build.log
           if-no-files-found: ignore
 
       - name: Upload Windows package
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: FB2-Rust-Windows-x64
           path: FB2-Rust-Windows-x64.zip
@@ -147,7 +147,7 @@ jobs:
           retention-days: 30
 
       - name: Upload Qt prototype
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: FB2-Rust-Qt-Windows-x64
           path: FB2-Rust-Qt-Windows-x64.zip
@@ -155,7 +155,7 @@ jobs:
           retention-days: 30
 
       - name: Upload Qt installer
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: FB2-Rust-Qt-Installer-Windows-x64
           path: installer/FB2-Rust-Qt-Setup-Windows-x64.exe
