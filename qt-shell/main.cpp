@@ -80,6 +80,7 @@ extern "C" char *fb2_rust_attachment_edit(const char *xml, size_t index, const c
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
 extern "C" char *fb2_rust_embed_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_insert_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
+extern "C" char *fb2_rust_insert_inline_image(const char *xml, size_t block_index, size_t char_position, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_add_binary(const char *xml, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
@@ -327,6 +328,7 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Добавить бинарный объект…"), QKeySequence(), &MainWindow::addBinaryObject);
+        add(insert_menu, QStringLiteral("Вставить изображение в абзац…"), QKeySequence(), &MainWindow::insertInlineImageFile);
         add(insert_menu, QStringLiteral("Вставить изображение из файла…"), QKeySequence(), &MainWindow::insertImageFile);
         add(insert_menu, QStringLiteral("Вставить таблицу…"), QKeySequence(), &MainWindow::insertTable);
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
@@ -1697,6 +1699,46 @@ private:
         dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         statusBar()->showMessage(QStringLiteral("Изображение добавлено во вложения и вставлено в текст · сохраните книгу"), 4500);
     }
+    void insertInlineImageFile() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Встроенное изображение доступно в режиме книги"), 3500); return; }
+        const QTextCursor cursor = editor_->textCursor();
+        const int block = cursor.blockNumber();
+        const QString block_text = cursor.block().text();
+        const QString prefix_text = block_text.left(cursor.positionInBlock());
+        const int visible_position = prefix_text.toUcs4().size();
+        const int image_markers_before = prefix_text.count(QChar::ObjectReplacementCharacter);
+        const size_t char_position = static_cast<size_t>(qMax(0, visible_position - image_markers_before));
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Вставить изображение в абзац"), QString(),
+            QStringLiteral("Изображения (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;Все файлы (*.*)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Встроенное изображение"), file.errorString()); return; }
+        if (file.size() > 64 * 1024 * 1024) { QMessageBox::warning(this, QStringLiteral("Встроенное изображение"), QStringLiteral("Размер файла превышает 64 МБ.")); return; }
+        const QByteArray encoded_data = file.readAll().toBase64();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Встроенное изображение"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+        const QByteArray id = QStringLiteral("img_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-'))).toUtf8();
+        const QByteArray content_type = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent).name().toUtf8();
+        char *updated = fb2_rust_insert_inline_image(synced, static_cast<size_t>(block), char_position,
+            id.constData(), content_type.constData(), encoded_data.constData());
+        fb2_rust_string_free(synced);
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Встроенное изображение"), QStringLiteral("Выберите абзац, заголовок, строфу или блок автора.")); return; }
+        xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Встроенное изображение"), QStringLiteral("Результат не удалось отобразить.")); return; }
+        loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        refreshBlockInfo();
+        const QTextBlock target = editor_->document()->findBlockByLineNumber(qBound(0, block, editor_->document()->blockCount() - 1));
+        QTextCursor next(target);
+        next.setPosition(target.position() + qMin(cursor.positionInBlock() + 1, target.text().size()));
+        editor_->setTextCursor(next);
+        dirty_ = true; rebuildTree(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Встроенное изображение добавлено · сохраните книгу"), 4500);
+    }
     void addBinaryObject() {
         if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Добавление вложения доступно в режиме книги"), 3500); return; }
         const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Добавить бинарный объект"));
@@ -1928,31 +1970,39 @@ private:
             }
             block_cursor.select(QTextCursor::BlockUnderCursor);
             block_cursor.mergeCharFormat(character_format);
-            if (kind == QStringLiteral("Рисунок") && !block.text().contains(QChar::ObjectReplacementCharacter)) {
-                const auto refs = info.value("images").toArray();
-                if (!refs.isEmpty()) {
-                    const QByteArray source = xml_.toUtf8();
-                    const QByteArray reference = refs.first().toString().toUtf8();
+            const auto refs = info.value("images").toArray();
+            if (!refs.isEmpty()) {
+                const QByteArray source = xml_.toUtf8();
+                int next_inline_image = 0;
+                for (const auto &ref : refs) {
+                    const QByteArray reference = ref.toString().toUtf8();
                     char *raw_image = fb2_rust_image_data(source.constData(), reference.constData());
-                    if (raw_image) {
-                        const auto image_data = QJsonDocument::fromJson(QByteArray(raw_image)).object();
-                        fb2_rust_string_free(raw_image);
-                        const QByteArray encoded = image_data.value("data").toString().toLatin1();
-                        QImage image;
-                        if (image.loadFromData(QByteArray::fromBase64(encoded))) {
-                            QString image_id = QString::fromUtf8(reference);
-                            if (image_id.startsWith(QLatin1Char('#'))) image_id.remove(0, 1);
-                            const QString resource_name = QStringLiteral("fb2-image:///%1").arg(image_id);
-                            editor_->document()->addResource(QTextDocument::ImageResource, QUrl(resource_name), image);
-                            QTextImageFormat image_format;
-                            image_format.setName(resource_name);
-                            const qreal width = qMin<qreal>(image.width(), 420.0);
-                            image_format.setWidth(width);
-                            image_format.setHeight(image.height() * width / image.width());
-                            block_cursor.select(QTextCursor::BlockUnderCursor);
-                            block_cursor.removeSelectedText();
-                            block_cursor.insertImage(image_format);
-                        }
+                    if (!raw_image) continue;
+                    const auto image_data = QJsonDocument::fromJson(QByteArray(raw_image)).object();
+                    fb2_rust_string_free(raw_image);
+                    QImage image;
+                    if (!image.loadFromData(QByteArray::fromBase64(image_data.value("data").toString().toLatin1()))) continue;
+                    QString image_id = QString::fromUtf8(reference);
+                    if (image_id.startsWith(QLatin1Char('#'))) image_id.remove(0, 1);
+                    const QString resource_name = QStringLiteral("fb2-image:///%1").arg(image_id);
+                    editor_->document()->addResource(QTextDocument::ImageResource, QUrl(resource_name), image);
+                    QTextImageFormat image_format;
+                    image_format.setName(resource_name);
+                    const qreal width = qMin<qreal>(image.width(), 420.0);
+                    image_format.setWidth(width);
+                    image_format.setHeight(image.height() * width / image.width());
+                    if (kind == QStringLiteral("Рисунок") && !block.text().contains(QChar::ObjectReplacementCharacter)) {
+                        block_cursor.select(QTextCursor::BlockUnderCursor);
+                        block_cursor.removeSelectedText();
+                        block_cursor.insertImage(image_format);
+                    } else {
+                        const int position = block.text().indexOf(QChar::ObjectReplacementCharacter, next_inline_image);
+                        if (position < 0) continue;
+                        QTextCursor image_cursor(block);
+                        image_cursor.setPosition(block.position() + position);
+                        image_cursor.setPosition(block.position() + position + 1, QTextCursor::KeepAnchor);
+                        image_cursor.insertImage(image_format);
+                        next_inline_image = position + 1;
                     }
                 }
             }

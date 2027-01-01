@@ -438,6 +438,26 @@ fn placeholder_line(block: &Block) -> Option<String> {
     None
 }
 
+fn rendered_line(block: &Block) -> String {
+    if let Some(placeholder) = placeholder_line(block) { return placeholder; }
+    let mut images = block.rich.marks.iter()
+        .filter(|mark| mark.tag == "image" && mark.span.is_empty() && mark.close.is_empty())
+        .map(|mark| mark.span.start)
+        .collect::<Vec<_>>();
+    if images.is_empty() { return block.rich.text.replace(['\n', '\r'], " "); }
+    images.sort_unstable();
+    let mut output = String::new();
+    let mut last = 0;
+    for position in images {
+        if position < last || position > block.rich.text.len() || !block.rich.text.is_char_boundary(position) { continue; }
+        output.push_str(&block.rich.text[last..position]);
+        output.push('\u{fffc}');
+        last = position;
+    }
+    output.push_str(&block.rich.text[last..].replace(['\n', '\r'], " "));
+    output
+}
+
 impl Block {
     // Пустая строка имеет собственный тег FB2, но редактируется как абзац.
     pub fn refresh_line(&mut self) {
@@ -503,7 +523,7 @@ pub unsafe extern "C" fn fb2_rust_render(xml: *const std::ffi::c_char) -> *mut s
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
-        let text = blocks.iter().map(|b| placeholder_line(b).unwrap_or_else(|| b.rich.text.replace(['\n', '\r'], " "))).collect::<Vec<_>>().join("\n");
+        let text = blocks.iter().map(rendered_line).collect::<Vec<_>>().join("\n");
         CString::new(text).ok().map(CString::into_raw)
     });
     result.ok().flatten().unwrap_or(std::ptr::null_mut())
@@ -1290,6 +1310,52 @@ pub unsafe extern "C" fn fb2_rust_insert_image(xml: *const std::ffi::c_char, blo
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_inline_image(xml: *const std::ffi::c_char, block_index: usize, char_position: usize, id: *const std::ffi::c_char, content_type: *const std::ffi::c_char, encoded_data: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || id.is_null() || content_type.is_null() || encoded_data.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let id = CStr::from_ptr(id).to_str().ok()?;
+        let content_type = CStr::from_ptr(content_type).to_str().ok()?.trim();
+        let encoded_data = CStr::from_ptr(encoded_data).to_str().ok()?;
+        if !regex::Regex::new(r"^[\p{L}_][\p{L}\p{M}\d_.-]*$").ok()?.is_match(id)
+            || content_type.is_empty() || encoded_data.is_empty()
+            || !encoded_data.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) { return None; }
+        let mut blocks = parse(source).ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        if !root.has_tag_name((NS, "FictionBook")) || doc.descendants().any(|node| node.attribute("id") == Some(id)) { return None; }
+        let xlink_prefix = root.lookup_prefix("http://www.w3.org/1999/xlink")
+            .filter(|prefix| !prefix.is_empty()).unwrap_or("xlink");
+        let fb_prefix = root.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+            .map_or(String::new(), |prefix| format!("{prefix}:"));
+        let add_xlink_namespace = root.lookup_prefix("http://www.w3.org/1999/xlink").is_none();
+        let escaped_id = id.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let escaped_type = content_type.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        drop(doc);
+
+        let block = blocks.get_mut(block_index)?;
+        if block.table.is_some() || !matches!(block.kind.as_str(), "Текст" | "Заголовок" | "Заголовок секции" | "Подзаголовок" | "Стих" | "Автор" | "Аннотация") { return None; }
+        let byte_position = if char_position == block.rich.text.chars().count() { block.rich.text.len() }
+            else { block.rich.text.char_indices().nth(char_position)?.0 };
+        block.rich.inline_image(byte_position, format!("<{xlink_prefix}:image {xlink_prefix}:href=\"#{escaped_id}\"/>" )).ok()?;
+        let mut output = source.to_owned();
+        sync(&mut output, &mut blocks);
+        let updated_doc = roxmltree::Document::parse(&output).ok()?;
+        let updated_root = updated_doc.root_element();
+        let updated_root_range = updated_root.range();
+        let root_close = updated_root_range.start + output[updated_root_range.clone()].rfind("</")?;
+        let root_start = updated_root_range.start + output[updated_root_range].find('>')?;
+        drop(updated_doc);
+        output.insert_str(root_close, &format!("\n<{fb_prefix}binary id=\"{escaped_id}\" content-type=\"{escaped_type}\">{encoded_data}</{fb_prefix}binary>"));
+        if add_xlink_namespace { output.insert_str(root_start, " xmlns:xlink=\"http://www.w3.org/1999/xlink\""); }
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_add_binary(xml: *const std::ffi::c_char, id: *const std::ffi::c_char, content_type: *const std::ffi::c_char, encoded_data: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || id.is_null() || content_type.is_null() || encoded_data.is_null() { return std::ptr::null_mut(); }
@@ -1785,7 +1851,7 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             // section headings, tables, and other structural elements.
             if lines.len().checked_add(blocks.len())? > 2_000_000
                 || lines.len().checked_mul(blocks.len())? > 2_000_000 { return None; }
-            let old = blocks.iter().map(|b| placeholder_line(b).unwrap_or_else(|| b.rich.text.clone())).collect::<Vec<_>>();
+            let old = blocks.iter().map(rendered_line).collect::<Vec<_>>();
             let n = old.len();
             let m = lines.len();
             let width = m + 1;
@@ -1845,10 +1911,16 @@ pub unsafe extern "C" fn fb2_rust_update(xml: *const std::ffi::c_char, text: *co
             if blocks.len() != m { return None; }
         }
         for (block, line) in blocks.iter_mut().zip(lines) {
-            let value = line.trim_end_matches('\r');
+            let mut value = line.trim_end_matches('\r').to_owned();
             if let Some(placeholder) = placeholder_line(block) {
                 if placeholder != value && !(block.kind == "Рисунок" && value == "\u{fffc}") { return None; }
                 continue;
+            }
+            let inline_image_count = block.rich.marks.iter()
+                .filter(|mark| mark.tag == "image" && mark.span.is_empty() && mark.close.is_empty()).count();
+            if inline_image_count > 0 {
+                if value.chars().filter(|ch| *ch == '\u{fffc}').count() != inline_image_count { return None; }
+                value = value.replace('\u{fffc}', "");
             }
             if block.rich.text != value {
                 let old = block.rich.text.chars().collect::<Vec<_>>();
