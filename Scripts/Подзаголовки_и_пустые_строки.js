@@ -15,13 +15,13 @@ function Run() {
 
     function ordinary(p) {
         return p && p.nodeName == "P" && !p.className &&
-            (p.innerText || "").replace(/[\\s\\u00a0]/g, "").length > 0 &&
+            (p.innerText || "").replace(/[\s\u00a0]/g, "").length > 0 &&
             p.getElementsByTagName("IMG").length == 0;
     }
 
     function emptyLine(p) {
         return p && p.nodeName == "P" && !p.className &&
-            (p.innerText || "").replace(/[\\s\\u00a0]/g, "").length == 0 &&
+            (p.innerText || "").replace(/[\s\u00a0]/g, "").length == 0 &&
             p.getElementsByTagName("IMG").length == 0;
     }
 
@@ -43,6 +43,6 @@ function Run() {
     }
 
     FBE.message("Подзаголовков преобразовано: " + subtitles +
-        "\\nПустых строк добавлено: " + added +
-        "\\nПустых строк уже было: " + existing);
+        "\nПустых строк добавлено: " + added +
+        "\nПустых строк уже было: " + existing);
 }
