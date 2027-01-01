@@ -224,10 +224,15 @@ public:
         QMenu *edit_menu = menuBar()->addMenu(QStringLiteral("Правка"));
         QAction *undo_action = edit_menu->addAction(QStringLiteral("Отменить"));
         undo_action->setShortcut(QKeySequence::Undo);
-        connect(undo_action, &QAction::triggered, editor_, &QTextEdit::undo);
+        connect(undo_action, &QAction::triggered, this, &MainWindow::undoText);
         QAction *redo_action = edit_menu->addAction(QStringLiteral("Повторить"));
         redo_action->setShortcut(QKeySequence::Redo);
-        connect(redo_action, &QAction::triggered, editor_, &QTextEdit::redo);
+        connect(redo_action, &QAction::triggered, this, &MainWindow::redoText);
+        edit_menu->addSeparator();
+        add(edit_menu, QStringLiteral("Вырезать"), QKeySequence::Cut, &MainWindow::cutText);
+        add(edit_menu, QStringLiteral("Копировать"), QKeySequence::Copy, &MainWindow::copyText);
+        add(edit_menu, QStringLiteral("Вставить"), QKeySequence::Paste, &MainWindow::pasteText);
+        add(edit_menu, QStringLiteral("Выделить всё"), QKeySequence::SelectAll, &MainWindow::selectAllText);
         edit_menu->addSeparator();
         add(edit_menu, QStringLiteral("Найти…"), QKeySequence::Find, &MainWindow::findText);
         add(edit_menu, QStringLiteral("Найти далее"), QKeySequence(Qt::Key_F3), &MainWindow::findNext);
@@ -445,6 +450,13 @@ private:
         action->setShortcut(shortcut);
         connect(action, &QAction::triggered, this, slot);
     }
+
+    void undoText() { if (source_mode_) xml_editor_->undo(); else editor_->undo(); }
+    void redoText() { if (source_mode_) xml_editor_->redo(); else editor_->redo(); }
+    void cutText() { if (source_mode_) xml_editor_->cut(); else editor_->cut(); }
+    void copyText() { if (source_mode_) xml_editor_->copy(); else editor_->copy(); }
+    void pasteText() { if (source_mode_) xml_editor_->paste(); else editor_->paste(); }
+    void selectAllText() { if (source_mode_) xml_editor_->selectAll(); else editor_->selectAll(); }
 
     void addFormatAction(QMenu *menu, const QString &label, QKeySequence shortcut, const char *tag) {
         QAction *action = menu->addAction(label);
