@@ -1911,7 +1911,7 @@ pub unsafe extern "C" fn fb2_rust_process_markers(
             let mut rich = block.rich.clone();
             let start = rich.text[..range.start].chars().count();
             let end = rich.text[..range.end].chars().count();
-            if rich.text[range.clone()] != replacement {
+            if &rich.text[range.clone()] != replacement {
                 rich.delete_char_range(start..end);
                 rich.insert_text(replacement, start);
                 edits.push((block.range.clone(), rich.xml()));
