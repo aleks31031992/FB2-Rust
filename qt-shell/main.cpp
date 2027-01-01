@@ -20,6 +20,9 @@
 #include <QDesktopServices>
 #include <QFormLayout>
 #include <QFrame>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPen>
 #include <QLineEdit>
 #include <QComboBox>
 #include <QCheckBox>
@@ -170,7 +173,45 @@ public:
     using CtrlClickHandler = std::function<void(QTextCursor)>;
     using QTextEdit::QTextEdit;
     void setCtrlClickHandler(CtrlClickHandler handler) { ctrl_click_handler_ = std::move(handler); }
+    void setBlockInfo(const QJsonArray &info) {
+        QHash<QString, QVector<int>> ranges;
+        for (int block_index = 0; block_index < info.size(); ++block_index) {
+            const QJsonArray path = info.at(block_index).toObject().value(QStringLiteral("sections")).toArray();
+            for (int level = 0; level < path.size(); ++level) {
+                const QString id = QString::number(static_cast<quint64>(path.at(level).toDouble()));
+                auto it = ranges.find(id);
+                if (it == ranges.end()) ranges.insert(id, {block_index, block_index, level, path.size()});
+                else (*it)[1] = block_index;
+            }
+        }
+        section_spans_.clear();
+        section_spans_.reserve(ranges.size());
+        for (auto it = ranges.cbegin(); it != ranges.cend(); ++it) {
+            const QVector<int> span = it.value();
+            if (span.size() >= 4) section_spans_.push_back({span[0], span[1], span[2], span[3]});
+        }
+        viewport()->update();
+    }
 protected:
+    void paintEvent(QPaintEvent *event) override {
+        QTextEdit::paintEvent(event);
+        if (section_spans_.isEmpty()) return;
+        QPainter painter(viewport());
+        painter.setClipRect(event->rect());
+        const QColor guide(QStringLiteral("#009600"));
+        for (const SectionSpan &span : section_spans_) {
+            const QTextBlock first_block = document()->findBlockByNumber(span.first_block);
+            const QTextBlock last_block = document()->findBlockByNumber(span.last_block);
+            if (!first_block.isValid() || !last_block.isValid()) continue;
+            const QRect first_rect = cursorRect(QTextCursor(first_block));
+            QTextCursor end_cursor(last_block);
+            end_cursor.movePosition(QTextCursor::EndOfBlock);
+            const QRect last_rect = cursorRect(end_cursor);
+            const int x = first_rect.left() - (span.depth - span.level) * 18 + 1;
+            painter.setPen(QPen(guide, 2));
+            painter.drawLine(x, first_rect.top(), x, last_rect.bottom());
+        }
+    }
     void mousePressEvent(QMouseEvent *event) override {
         if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::ControlModifier) && ctrl_click_handler_) {
             QTextCursor cursor = cursorForPosition(event->pos());
@@ -180,7 +221,9 @@ protected:
         QTextEdit::mousePressEvent(event);
     }
 private:
+    struct SectionSpan { int first_block; int last_block; int level; int depth; };
     CtrlClickHandler ctrl_click_handler_;
+    QVector<SectionSpan> section_spans_;
 };
 
 struct XmlTag {
@@ -208,7 +251,9 @@ public:
         tree_->setMinimumWidth(240);
         tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         auto *link_editor = new LinkTextEdit;
+        visual_editor_ = link_editor;
         editor_ = link_editor;
+        editor_->setFont(QFont(QStringLiteral("Verdana"), 12));
         editor_->setAcceptRichText(false);
         link_editor->setCtrlClickHandler([this](QTextCursor cursor) { editor_->setTextCursor(cursor); gotoLinkTarget(); });
         xml_editor_ = new QPlainTextEdit;
@@ -241,6 +286,9 @@ public:
         };
         description_layout->addWidget(make_description_field(QStringLiteral("Аннотация"), &annotation_editor_));
         description_layout->addWidget(make_description_field(QStringLiteral("История"), &history_editor_));
+        description_panel->setStyleSheet(QStringLiteral("background-color: #dcdcdc;"));
+        annotation_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
+        history_editor_->setFont(QFont(QStringLiteral("Tahoma"), 8));
         auto *page_splitter = new QSplitter(Qt::Vertical);
         page_splitter->addWidget(description_panel);
         page_splitter->addWidget(editor_stack_);
@@ -2379,6 +2427,7 @@ private:
         char *raw = fb2_rust_block_info(source.constData());
         block_info_data_ = raw ? QJsonDocument::fromJson(QByteArray(raw)).array() : QJsonArray();
         if (raw) fb2_rust_string_free(raw);
+        if (visual_editor_) visual_editor_->setBlockInfo(block_info_data_);
         QTextBlock block = editor_->document()->begin();
         int index = 0;
         while (block.isValid() && index < block_info_data_.size()) {
@@ -2386,23 +2435,47 @@ private:
             const QString kind = info.value("kind").toString();
             QTextBlockFormat block_format = block.blockFormat();
             block_format.setLeftMargin(info.value("depth").toInt() * 18.0);
-            block_format.setTopMargin(info.value("heading").toBool() ? 9.0 : 2.0);
+            block_format.setTopMargin(info.value("heading").toBool() ? 9.0 : 3.0);
+            block_format.setBottomMargin(info.value("heading").toBool() ? 7.0 : 3.0);
+            block_format.setAlignment(Qt::AlignJustify);
+            block_format.setTextIndent(36.0);
             QTextCursor block_cursor(block);
-            block_cursor.setBlockFormat(block_format);
             QTextCharFormat character_format;
             if (info.value("heading").toBool()) {
+                block_format.setAlignment(Qt::AlignCenter);
+                block_format.setTextIndent(0.0);
+                block_format.setBackground(QColor(QStringLiteral("#009600")));
                 character_format.setFontWeight(QFont::Bold);
                 character_format.setFontPointSize(kind == QStringLiteral("Заголовок") ? 15 : 13);
-                character_format.setForeground(QColor(QStringLiteral("#23466d")));
-            } else if (kind == QStringLiteral("Цитата") || kind == QStringLiteral("Эпиграф")) {
-                character_format.setForeground(QColor(QStringLiteral("#526b47")));
+                character_format.setForeground(QColor(Qt::white));
+            } else if (kind == QStringLiteral("Цитата")) {
+                block_format.setLeftMargin(block_format.leftMargin() + 36.0);
+                block_format.setRightMargin(36.0);
+                character_format.setForeground(QColor(QStringLiteral("#b46400")));
+            } else if (kind == QStringLiteral("Эпиграф")) {
+                block_format.setLeftMargin(block_format.leftMargin() + 96.0);
+                character_format.setForeground(QColor(QStringLiteral("#0000f0")));
             } else if (kind == QStringLiteral("Подзаголовок")) {
+                block_format.setAlignment(Qt::AlignCenter);
+                block_format.setTextIndent(0.0);
+                character_format.setFontWeight(QFont::Bold);
                 character_format.setForeground(QColor(QStringLiteral("#76519a")));
+            } else if (kind == QStringLiteral("Автор")) {
+                block_format.setLeftMargin(block_format.leftMargin() + 48.0);
+                block_format.setTextIndent(0.0);
+                character_format.setForeground(QColor(QStringLiteral("#c04040")));
+            } else if (kind == QStringLiteral("Стих")) {
+                block_format.setAlignment(Qt::AlignLeft);
+                block_format.setBottomMargin(0.0);
             } else if (kind == QStringLiteral("Таблица")) {
+                block_format.setTextIndent(0.0);
                 character_format.setForeground(QColor(QStringLiteral("#875f31")));
             } else if (kind == QStringLiteral("Рисунок")) {
+                block_format.setAlignment(Qt::AlignCenter);
+                block_format.setTextIndent(0.0);
                 character_format.setForeground(QColor(QStringLiteral("#476c86")));
             }
+            block_cursor.setBlockFormat(block_format);
             block_cursor.select(QTextCursor::BlockUnderCursor);
             block_cursor.mergeCharFormat(character_format);
             const auto refs = info.value("images").toArray();
@@ -2529,6 +2602,7 @@ private:
     }
 
     QTreeWidget *tree_ = nullptr;
+    LinkTextEdit *visual_editor_ = nullptr;
     QTextEdit *editor_ = nullptr;
     QPlainTextEdit *xml_editor_ = nullptr;
     QStackedWidget *editor_stack_ = nullptr;

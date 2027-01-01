@@ -567,7 +567,8 @@ pub unsafe extern "C" fn fb2_rust_block_info(xml: *const std::ffi::c_char) -> *m
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let blocks = parse(source).ok()?;
         let info = blocks.iter().enumerate().map(|(index, b)| serde_json::json!({
-            "index": index, "kind": b.kind, "depth": b.depth, "heading": b.heading, "text": b.rich.text, "images": b.images
+            "index": index, "kind": b.kind, "depth": b.depth, "heading": b.heading,
+            "text": b.rich.text, "images": b.images, "sections": b.sections
         })).collect::<Vec<_>>();
         CString::new(serde_json::to_string(&info).ok()?).ok().map(CString::into_raw)
     });
