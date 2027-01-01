@@ -68,7 +68,11 @@
 #include <QHash>
 #include <QScrollArea>
 #include <QSettings>
+#include <QTimer>
+#include <atomic>
 #include <functional>
+#include <memory>
+#include <thread>
 #include <utility>
 #ifdef Q_OS_WIN
 #include <Windows.h>
@@ -185,9 +189,18 @@ struct XmlTag {
     bool self_closing = false;
 };
 
+struct ScriptRunState {
+    QString source;
+    QByteArray result;
+    std::atomic_bool finished{false};
+};
+
 class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
+        script_poll_timer_ = new QTimer(this);
+        script_poll_timer_->setInterval(50);
+        connect(script_poll_timer_, &QTimer::timeout, this, &MainWindow::pollScriptRun);
         tree_ = new QTreeWidget;
         tree_->setHeaderLabel(QStringLiteral("Секции"));
         tree_->setMinimumWidth(240);
@@ -1816,6 +1829,7 @@ private:
         }
     }
     void runScript(const QString &path) {
+        if (script_run_) { statusBar()->showMessage(QStringLiteral("Дождитесь завершения текущего скрипта"), 3000); return; }
         if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
         QString source = source_mode_ ? xml_editor_->toPlainText() : xml_;
         if (!source_mode_) {
@@ -1828,10 +1842,35 @@ private:
         }
         const QByteArray source_bytes = source.toUtf8();
         const QByteArray script_path = path.toUtf8();
-        char *raw = fb2_rust_run_script(source_bytes.constData(), script_path.constData());
-        if (!raw) { QMessageBox::warning(this, QStringLiteral("Скрипт"), QStringLiteral("Не удалось прочитать или запустить скрипт.")); return; }
-        const auto result = QJsonDocument::fromJson(QByteArray(raw)).object();
-        fb2_rust_string_free(raw);
+        auto state = std::make_shared<ScriptRunState>();
+        state->source = source;
+        script_run_ = state;
+        if (script_menu_) script_menu_->setEnabled(false);
+        script_poll_timer_->start();
+        std::thread([state, source_bytes, script_path] {
+            char *raw = fb2_rust_run_script(source_bytes.constData(), script_path.constData());
+            if (raw) {
+                state->result = QByteArray(raw);
+                fb2_rust_string_free(raw);
+            }
+            state->finished.store(true, std::memory_order_release);
+        }).detach();
+        statusBar()->showMessage(QStringLiteral("Выполняется скрипт %1…").arg(QFileInfo(path).completeBaseName()));
+    }
+    void pollScriptRun() {
+        const auto state = script_run_;
+        if (!state || !state->finished.load(std::memory_order_acquire)) return;
+        script_poll_timer_->stop();
+        script_run_.reset();
+        if (script_menu_) script_menu_->setEnabled(true);
+        if (state->result.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Скрипт"), QStringLiteral("Не удалось прочитать или запустить скрипт."));
+            return;
+        }
+        finishScript(state->result, state->source);
+    }
+    void finishScript(const QByteArray &raw, const QString &source) {
+        const auto result = QJsonDocument::fromJson(raw).object();
         if (!result.value("ok").toBool()) {
             QMessageBox::warning(this, QStringLiteral("Ошибка скрипта"), result.value("error").toString());
             return;
@@ -2420,6 +2459,8 @@ private:
     QTabWidget *property_tabs_ = nullptr;
     QMenu *script_menu_ = nullptr;
     QMenu *recent_menu_ = nullptr;
+    QTimer *script_poll_timer_ = nullptr;
+    std::shared_ptr<ScriptRunState> script_run_;
     QStringList script_folders_;
     QStringList recent_files_;
     QWidget *table_page_ = nullptr;
