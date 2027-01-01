@@ -52,6 +52,7 @@
 #include <QTextBlock>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QListWidget>
 #include <QUuid>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -349,6 +350,9 @@ public:
         add(insert_menu, QStringLiteral("Автор"), QKeySequence(Qt::ALT | Qt::Key_A), &MainWindow::makeAuthor);
         add(insert_menu, QStringLiteral("Добавить блок автора"), QKeySequence(), &MainWindow::addTextAuthor);
         add(insert_menu, QStringLiteral("Обычный абзац"), QKeySequence(Qt::ALT | Qt::Key_N), &MainWindow::makeParagraph);
+        QMenu *help_menu = menuBar()->addMenu(QStringLiteral("Справка"));
+        add(help_menu, QStringLiteral("Клавиши редактора…"), QKeySequence(Qt::Key_F1), &MainWindow::showKeyboardHelp);
+        add(help_menu, QStringLiteral("О программе…"), QKeySequence(), &MainWindow::showAbout);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
         block_info_ = new QLabel(QStringLiteral("Откройте книгу, чтобы увидеть свойства блока."), tabs);
@@ -425,6 +429,21 @@ protected:
     }
 
 private:
+    void showKeyboardHelp() {
+        QMessageBox::information(this, QStringLiteral("Клавиши редактора"),
+            QStringLiteral("F2 — сохранить · Shift+F2 — сохранить как · F8 — проверить FB2\n"
+                           "Ctrl+F — найти · Ctrl+H — заменить · F3 / Shift+F3 — следующее / предыдущее\n"
+                           "Ctrl+B / Ctrl+I — полужирный / курсив · Ctrl+T — создать секцию\n"
+                           "Shift+Enter — создать секцию из абзаца\n"
+                           "F6 — переключить текстовый редактор и исходный XML\n"
+                           "Ctrl+Z / Ctrl+Y — отменить / повторить · Ctrl+A — выделить всё"));
+    }
+    void showAbout() {
+        QMessageBox::about(this, QStringLiteral("О программе"),
+            QStringLiteral("<b>FB2 Rust — Qt 6</b><br>Редактор книг FictionBook 2.0.<br><br>"
+                           "Миграционный прототип. Часть команд классического FictionBook Editor ещё переносится."));
+    }
+
     bool maybeSave() {
         if (!dirty_) return true;
         const auto choice = QMessageBox::question(this, QStringLiteral("Сохранение"), QStringLiteral("Сохранить изменения?"),
@@ -1525,13 +1544,52 @@ private:
         fb2_rust_string_free(raw);
         const QString details = result.value("message").toString();
         if (result.value("valid").toBool()) {
-            QMessageBox::information(this, QStringLiteral("Проверка FB2"), details.isEmpty()
-                ? QStringLiteral("Ошибок не найдено. Структура соответствует схеме FB2.")
-                : QStringLiteral("Структура соответствует схеме FB2.\n\nПредупреждения:\n%1").arg(details));
+            if (details.isEmpty()) QMessageBox::information(this, QStringLiteral("Проверка FB2"), QStringLiteral("Ошибок не найдено. Структура соответствует схеме FB2."));
+            else showValidationDetails(QStringLiteral("Структура соответствует схеме FB2. Найдены предупреждения:"), details);
         } else {
-            QMessageBox::warning(this, QStringLiteral("Проверка FB2"), details.isEmpty()
-                ? QStringLiteral("Документ не прошёл проверку схемы FB2.") : details);
+            showValidationDetails(QStringLiteral("Документ не прошёл проверку схемы FB2."), details);
         }
+    }
+    void showValidationDetails(const QString &heading, const QString &details) {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Проверка FB2"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *label = new QLabel(heading, &dialog);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+        auto *issues = new QListWidget(&dialog);
+        const QRegularExpression location(QStringLiteral("^(\\d+):(\\d+)\\s+(.*)$"));
+        for (const QString &line : details.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            auto *item = new QListWidgetItem(line, issues);
+            const auto match = location.match(line);
+            if (match.hasMatch()) {
+                item->setData(Qt::UserRole, match.captured(1).toInt());
+                item->setData(Qt::UserRole + 1, match.captured(2).toInt());
+            }
+        }
+        layout->addWidget(issues);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        auto *go = buttons->addButton(QStringLiteral("Перейти к месту"), QDialogButtonBox::ActionRole);
+        auto navigate = [this, &dialog, issues] {
+            const auto *item = issues->currentItem();
+            if (!item || item->data(Qt::UserRole).toInt() < 1) return;
+            if (!source_mode_) toggleSourceMode();
+            const int line = item->data(Qt::UserRole).toInt() - 1;
+            const int column = item->data(Qt::UserRole + 1).toInt() - 1;
+            const QTextBlock block = xml_editor_->document()->findBlockByNumber(line);
+            if (!block.isValid()) return;
+            QTextCursor cursor(xml_editor_->document());
+            cursor.setPosition(qMin(block.position() + qMax(0, column), block.position() + block.length() - 1));
+            xml_editor_->setTextCursor(cursor);
+            xml_editor_->setFocus();
+            dialog.accept();
+        };
+        connect(go, &QPushButton::clicked, &dialog, navigate);
+        connect(issues, &QListWidget::itemDoubleClicked, &dialog, [navigate](QListWidgetItem *) { navigate(); });
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+        layout->addWidget(buttons);
+        dialog.resize(780, 360);
+        dialog.exec();
     }
     void showTextStats() {
         if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
