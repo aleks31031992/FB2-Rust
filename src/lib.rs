@@ -1290,6 +1290,35 @@ pub unsafe extern "C" fn fb2_rust_insert_image(xml: *const std::ffi::c_char, blo
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_add_binary(xml: *const std::ffi::c_char, id: *const std::ffi::c_char, content_type: *const std::ffi::c_char, encoded_data: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || id.is_null() || content_type.is_null() || encoded_data.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let id = CStr::from_ptr(id).to_str().ok()?;
+        let content_type = CStr::from_ptr(content_type).to_str().ok()?;
+        let encoded_data = CStr::from_ptr(encoded_data).to_str().ok()?;
+        if !regex::Regex::new(r"^[\p{L}_][\p{L}\p{M}\d_.-]*$").ok()?.is_match(id)
+            || content_type.trim().is_empty() || encoded_data.is_empty()
+            || !encoded_data.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) { return None; }
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        if !root.has_tag_name((NS, "FictionBook")) || doc.descendants().any(|node| node.attribute("id") == Some(id)) { return None; }
+        let root_close = root.range().start + source[root.range()].rfind("</")?;
+        let prefix = root.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+            .map_or(String::new(), |prefix| format!("{prefix}:"));
+        let escaped_id = id.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let escaped_type = content_type.trim().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(root_close, &format!("\n<{prefix}binary id=\"{escaped_id}\" content-type=\"{escaped_type}\">{encoded_data}</{prefix}binary>"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, index: usize, kind: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || kind.is_null() { return std::ptr::null_mut(); }

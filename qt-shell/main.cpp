@@ -80,6 +80,7 @@ extern "C" char *fb2_rust_attachment_edit(const char *xml, size_t index, const c
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
 extern "C" char *fb2_rust_embed_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_insert_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
+extern "C" char *fb2_rust_add_binary(const char *xml, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
 extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
@@ -323,6 +324,7 @@ public:
         script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
+        add(insert_menu, QStringLiteral("Добавить бинарный объект…"), QKeySequence(), &MainWindow::addBinaryObject);
         add(insert_menu, QStringLiteral("Вставить изображение из файла…"), QKeySequence(), &MainWindow::insertImageFile);
         add(insert_menu, QStringLiteral("Вставить таблицу…"), QKeySequence(), &MainWindow::insertTable);
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
@@ -1667,6 +1669,28 @@ private:
         editor_->setTextCursor(QTextCursor(target));
         dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         statusBar()->showMessage(QStringLiteral("Изображение добавлено во вложения и вставлено в текст · сохраните книгу"), 4500);
+    }
+    void addBinaryObject() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Добавление вложения доступно в режиме книги"), 3500); return; }
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Добавить бинарный объект"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Бинарный объект"), file.errorString()); return; }
+        if (file.size() > 64 * 1024 * 1024) { QMessageBox::warning(this, QStringLiteral("Бинарный объект"), QStringLiteral("Размер файла превышает 64 МБ.")); return; }
+        const QByteArray encoded_data = file.readAll().toBase64();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Бинарный объект"), QStringLiteral("Не удалось синхронизировать текущую книгу.")); return; }
+        const QByteArray id = QStringLiteral("bin_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-'))).toUtf8();
+        const QByteArray content_type = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent).name().toUtf8();
+        char *updated = fb2_rust_add_binary(synced, id.constData(), content_type.constData(), encoded_data.constData());
+        fb2_rust_string_free(synced);
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Бинарный объект"), QStringLiteral("Не удалось добавить вложение в книгу.")); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        dirty_ = true;
+        statusBar()->showMessage(QStringLiteral("Бинарный объект добавлен как %1 · сохраните книгу").arg(QString::fromUtf8(id)), 5000);
     }
     void chooseImageAttachment() {
         const int block = editor_->textCursor().blockNumber();
