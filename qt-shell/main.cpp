@@ -69,6 +69,11 @@
 #include <QSettings>
 #include <functional>
 #include <utility>
+#ifdef Q_OS_WIN
+#include <Windows.h>
+#include <spellcheck.h>
+#include <wrl/client.h>
+#endif
 
 extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_validate(const char *xml);
@@ -321,6 +326,7 @@ public:
         add(service_menu, QStringLiteral("Вложения и ссылки…"), QKeySequence(), &MainWindow::manageAttachments);
         add(service_menu, QStringLiteral("Работа с маркерами…"), QKeySequence(), &MainWindow::processMarkers);
         add(service_menu, QStringLiteral("Статистика текста…"), QKeySequence(), &MainWindow::showTextStats);
+        add(service_menu, QStringLiteral("Проверка орфографии…"), QKeySequence(Qt::Key_F7), &MainWindow::checkSpelling);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
@@ -1632,6 +1638,112 @@ private:
                 .arg(stats.value("sections").toInt())
                 .arg(stats.value("tables").toInt())
                 .arg(stats.value("images").toInt()));
+    }
+    void checkSpelling() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
+        if (source_mode_) { QMessageBox::information(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Проверка доступна в режиме книги, чтобы XML-теги не попадали в словарь.")); return; }
+#ifdef Q_OS_WIN
+        using Microsoft::WRL::ComPtr;
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool uninitialize = SUCCEEDED(initialized);
+        struct ComUninitializer { bool active; ~ComUninitializer() { if (active) CoUninitialize(); } } cleanup{uninitialize};
+        if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
+            QMessageBox::warning(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Не удалось инициализировать системный словарь Windows."));
+            return;
+        }
+        ComPtr<ISpellCheckerFactory> factory;
+        HRESULT result = CoCreateInstance(CLSID_SpellCheckerFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(factory.GetAddressOf()));
+        if (FAILED(result) || !factory) {
+            QMessageBox::warning(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Служба проверки орфографии Windows недоступна."));
+            return;
+        }
+        QStringList languages;
+        ComPtr<IEnumString> language_enumerator;
+        if (SUCCEEDED(factory->get_SupportedLanguages(language_enumerator.GetAddressOf())) && language_enumerator) {
+            for (;;) {
+                LPOLESTR language = nullptr;
+                ULONG fetched = 0;
+                if (language_enumerator->Next(1, &language, &fetched) != S_OK || fetched == 0) break;
+                languages.append(QString::fromWCharArray(language));
+                CoTaskMemFree(language);
+            }
+        }
+        if (languages.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Windows не нашла установленных словарей. Добавьте язык в настройках Windows и повторите проверку."));
+            return;
+        }
+        const int preferred = languages.indexOf(QStringLiteral("ru-RU"));
+        bool accepted = false;
+        const QString language = QInputDialog::getItem(this, QStringLiteral("Язык проверки"), QStringLiteral("Словарь:"),
+            languages, preferred >= 0 ? preferred : 0, false, &accepted);
+        if (!accepted) return;
+        ComPtr<ISpellChecker> checker;
+        result = factory->CreateSpellChecker(reinterpret_cast<LPCWSTR>(language.utf16()), checker.GetAddressOf());
+        if (FAILED(result) || !checker) {
+            QMessageBox::warning(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Не удалось открыть выбранный словарь."));
+            return;
+        }
+        const QString text = editor_->toPlainText();
+        ComPtr<IEnumSpellingError> errors;
+        result = checker->Check(reinterpret_cast<LPCWSTR>(text.utf16()), errors.GetAddressOf());
+        if (FAILED(result) || !errors) {
+            QMessageBox::warning(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Windows не смогла проверить текст этой книги."));
+            return;
+        }
+        int issue_count = 0;
+        int shift = 0;
+        for (;;) {
+            ComPtr<ISpellingError> error;
+            if (errors->Next(error.GetAddressOf()) != S_OK || !error) break;
+            ULONG raw_start = 0;
+            ULONG raw_length = 0;
+            if (FAILED(error->get_StartIndex(&raw_start)) || FAILED(error->get_Length(&raw_length))) continue;
+            const int start = static_cast<int>(raw_start) + shift;
+            const int length = static_cast<int>(raw_length);
+            if (start < 0 || length <= 0 || start + length > editor_->document()->characterCount() - 1) continue;
+            QTextCursor cursor(editor_->document());
+            cursor.setPosition(start);
+            cursor.setPosition(start + length, QTextCursor::KeepAnchor);
+            const QString word = cursor.selectedText();
+            editor_->setTextCursor(cursor);
+            ComPtr<IEnumString> suggestions;
+            QStringList candidates;
+            if (SUCCEEDED(checker->Suggest(reinterpret_cast<LPCWSTR>(word.utf16()), suggestions.GetAddressOf())) && suggestions) {
+                for (int i = 0; i < 8; ++i) {
+                    LPOLESTR candidate = nullptr;
+                    ULONG fetched = 0;
+                    if (suggestions->Next(1, &candidate, &fetched) != S_OK || fetched == 0) break;
+                    candidates.append(QString::fromWCharArray(candidate));
+                    CoTaskMemFree(candidate);
+                }
+            }
+            ++issue_count;
+            QMessageBox choice(this);
+            choice.setWindowTitle(QStringLiteral("Проверка орфографии"));
+            choice.setText(QStringLiteral("Неизвестное слово: «%1»\nСловарь: %2").arg(word, language));
+            auto *replace = choice.addButton(QStringLiteral("Исправить…"), QMessageBox::AcceptRole);
+            auto *skip = choice.addButton(QStringLiteral("Пропустить"), QMessageBox::ActionRole);
+            auto *stop = choice.addButton(QStringLiteral("Завершить"), QMessageBox::RejectRole);
+            replace->setEnabled(!candidates.isEmpty());
+            choice.exec();
+            if (choice.clickedButton() == stop) break;
+            if (choice.clickedButton() == replace) {
+                bool selected = false;
+                const QString replacement = QInputDialog::getItem(this, QStringLiteral("Исправление слова"), QStringLiteral("Заменить на:"), candidates, 0, false, &selected);
+                if (selected) {
+                    QTextCursor current(editor_->document());
+                    current.setPosition(start);
+                    current.setPosition(start + length, QTextCursor::KeepAnchor);
+                    current.insertText(replacement);
+                    shift += replacement.size() - length;
+                }
+            } else if (choice.clickedButton() != skip) break;
+        }
+        statusBar()->showMessage(QStringLiteral("Проверка орфографии завершена · найдено слов: %1").arg(issue_count), 5000);
+#else
+        QMessageBox::information(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Системная проверка орфографии пока настроена для Windows."));
+#endif
     }
     void saveScriptFolders() {
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));

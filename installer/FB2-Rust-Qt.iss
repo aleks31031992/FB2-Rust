@@ -19,6 +19,10 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\fb2-rust-qt.exe
 SetupLogging=yes
+DefaultLanguage=russian
+
+[Languages]
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные ярлыки:"; Flags: unchecked
