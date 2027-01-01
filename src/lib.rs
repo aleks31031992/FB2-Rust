@@ -1886,6 +1886,64 @@ pub unsafe extern "C" fn fb2_rust_replace_markers(xml: *const std::ffi::c_char, 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_process_markers(
+    xml: *const std::ffi::c_char,
+    replacement: *const std::ffi::c_char,
+    remove_empty_before: bool,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    use std::ops::Range;
+    if xml.is_null() || replacement.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let replacement = CStr::from_ptr(replacement).to_str().ok()?;
+        if replacement.chars().count() != 1 || replacement.chars().any(char::is_whitespace) { return None; }
+        let blocks = parse(source).ok()?;
+        let document = roxmltree::Document::parse(source).ok()?;
+        let nodes: std::collections::HashMap<_, _> = document.descendants()
+            .filter(|node| node.is_element()).map(|node| (node.range().start, node)).collect();
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut changed = 0usize;
+        let mut removed = 0usize;
+        for (index, block) in blocks.iter().enumerate() {
+            if block.kind != "Текст" || !matches!(block.parent.as_str(), "section" | "body") || block.rich.id_value().is_some() { continue; }
+            let Some(range) = list_marker_range(&block.rich.text) else { continue; };
+            let mut rich = block.rich.clone();
+            let start = rich.text[..range.start].chars().count();
+            let end = rich.text[..range.end].chars().count();
+            if rich.text[range.clone()] != replacement {
+                rich.delete_char_range(start..end);
+                rich.insert_text(replacement, start);
+                edits.push((block.range.clone(), rich.xml()));
+                changed += 1;
+            }
+            if remove_empty_before {
+                let mut node = *nodes.get(&block.range.start)?;
+                for previous in blocks[..index].iter().rev() {
+                    let Some(prev_node) = node.prev_siblings().skip(1)
+                        .find(|candidate| !candidate.is_text() || !candidate.text().unwrap_or("").trim().is_empty()) else { break; };
+                    if prev_node.range() != previous.range { break; }
+                    let empty = previous.kind == "Интервал"
+                        || previous.kind == "Текст" && previous.rich.marks.is_empty()
+                            && previous.rich.text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{200b}' | '\u{feff}')).is_empty();
+                    if !empty || previous.rich.id_value().is_some() { break; }
+                    edits.push((previous.range.clone(), String::new()));
+                    removed += 1;
+                    node = prev_node;
+                }
+            }
+        }
+        if changed == 0 && removed == 0 { return None; }
+        edits.sort_by(|left, right| right.0.start.cmp(&left.0.start));
+        let mut output = source.to_owned();
+        for (range, replacement) in edits { output.replace_range(range, &replacement); }
+        parse(&output).ok()?;
+        CString::new(serde_json::json!({"xml":output,"changed":changed,"removed":removed}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_move_section(xml: *const std::ffi::c_char, block_index: usize, inward: bool) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

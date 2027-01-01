@@ -119,6 +119,7 @@ extern "C" char *fb2_rust_decode_xml(const unsigned char *data, size_t len);
 extern "C" char *fb2_rust_encode_xml(const char *xml, const char *charset);
 extern "C" char *fb2_rust_marker_count(const char *xml);
 extern "C" char *fb2_rust_replace_markers(const char *xml, const char *replacement);
+extern "C" char *fb2_rust_process_markers(const char *xml, const char *replacement, bool remove_empty_before);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
 extern "C" void fb2_rust_string_free(char *value);
 
@@ -1840,7 +1841,7 @@ private:
             }
             const auto request = QJsonDocument::fromJson(message.mid(8).toUtf8()).object();
             if (request.contains(QStringLiteral("marker"))) {
-                processMarkers();
+                processMarkersWithOptions(request.value(QStringLiteral("marker")).toString(), request.value(QStringLiteral("clear")).toBool());
                 return;
             }
             const int stage = request.value(QStringLiteral("stage")).toInt();
@@ -2149,6 +2150,9 @@ private:
         dialog.exec();
     }
     void processMarkers() {
+        processMarkersWithOptions(QString(), true);
+    }
+    void processMarkersWithOptions(const QString &preferred_marker, bool remove_empty_before) {
         if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Маркеры доступны в режиме книги"), 3000); return; }
         const int cursor_block = editor_->textCursor().blockNumber();
         const QByteArray old_xml = xml_.toUtf8();
@@ -2165,15 +2169,20 @@ private:
         const auto items = info.value("items").toArray();
         for (int i = 0; i < qMin(5, items.size()); ++i) examples << QStringLiteral("• %1").arg(items.at(i).toObject().value("text").toString());
         const QStringList choices{QStringLiteral("•"), QStringLiteral("●"), QStringLiteral("○"), QStringLiteral("▪"), QStringLiteral("■"), QStringLiteral("□"), QStringLiteral("–"), QStringLiteral("—"), QStringLiteral("►"), QStringLiteral("◆"), QStringLiteral("◇"), QStringLiteral("✓")};
-        bool ok = false;
-        const QString marker = QInputDialog::getItem(this, QStringLiteral("Работа с маркерами"), QStringLiteral("Новый знак для %1 распознанных пунктов:").arg(count), choices, 0, false, &ok);
-        if (!ok) { fb2_rust_string_free(synced); return; }
+        QString marker = preferred_marker;
+        if (marker.isEmpty()) {
+            bool ok = false;
+            marker = QInputDialog::getItem(this, QStringLiteral("Работа с маркерами"), QStringLiteral("Новый знак для %1 распознанных пунктов:").arg(count), choices, 0, false, &ok);
+            if (!ok) { fb2_rust_string_free(synced); return; }
+        }
+        if (marker.size() != 1 || marker.front().isSpace()) { fb2_rust_string_free(synced); QMessageBox::warning(this, QStringLiteral("Работа с маркерами"), QStringLiteral("Задайте один непробельный знак.")); return; }
         const auto answer = QMessageBox::question(this, QStringLiteral("Подтверждение замены маркеров"),
-            QStringLiteral("Заменить маркеры в %1 абзацах на «%2»?\n\nПримеры:\n%3")
-                .arg(count).arg(marker, examples.join(QLatin1Char('\n'))), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            QStringLiteral("Заменить маркеры в %1 абзацах на «%2»?%3\n\nПримеры:\n%4")
+                .arg(count).arg(marker, remove_empty_before ? QStringLiteral("\nУбирать пустые строки перед пунктами.") : QString()).arg(examples.join(QLatin1Char('\n'))),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
         if (answer != QMessageBox::Yes) { fb2_rust_string_free(synced); return; }
         const QByteArray marker_bytes = marker.toUtf8();
-        char *result = fb2_rust_replace_markers(synced, marker_bytes.constData());
+        char *result = fb2_rust_process_markers(synced, marker_bytes.constData(), remove_empty_before);
         fb2_rust_string_free(synced);
         if (!result) { QMessageBox::warning(this, QStringLiteral("Маркеры"), QStringLiteral("Замена не выполнена: список мог измениться или маркеры уже совпадают.")); return; }
         const auto changed = QJsonDocument::fromJson(QByteArray(result)).object();
@@ -2190,7 +2199,8 @@ private:
         editor_->setTextCursor(QTextCursor(block));
         dirty_ = true;
         rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
-        statusBar()->showMessage(QStringLiteral("Маркеры заменены в %1 абзацах · сохраните книгу").arg(changed.value("changed").toInt()), 4500);
+        statusBar()->showMessage(QStringLiteral("Маркеры заменены: %1 · пустых строк удалено: %2 · сохраните книгу")
+            .arg(changed.value("changed").toInt()).arg(changed.value("removed").toInt()), 5500);
     }
     void rebuildTree() {
         tree_->clear();
