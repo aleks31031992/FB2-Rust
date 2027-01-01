@@ -103,7 +103,7 @@ extern "C" char *fb2_rust_clone_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_insert_body(const char *xml);
 extern "C" char *fb2_rust_insert_text_author(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_unwrap_section(const char *xml, size_t block_index);
-extern "C" char *fb2_rust_split_section(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_split_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_decode_xml(const unsigned char *data, size_t len);
 extern "C" char *fb2_rust_encode_xml(const char *xml, const char *charset);
 extern "C" char *fb2_rust_marker_count(const char *xml);
@@ -244,7 +244,7 @@ public:
         add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
         add(edit_menu, QStringLiteral("Склеить со следующим блоком"), QKeySequence(Qt::ALT | Qt::Key_Delete), &MainWindow::mergeContainer);
         add(edit_menu, QStringLiteral("Клонировать секцию или блок"), QKeySequence(), &MainWindow::cloneContainer);
-        add(edit_menu, QStringLiteral("Разделить секцию перед текущим блоком"), QKeySequence(), &MainWindow::splitSection);
+        add(edit_menu, QStringLiteral("Разделить контейнер перед текущим блоком"), QKeySequence(), &MainWindow::splitContainer);
         add(edit_menu, QStringLiteral("Убрать внешнюю секцию"), QKeySequence(), &MainWindow::unwrapSection);
         QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
         QAction *source_action = view_menu->addAction(QStringLiteral("Исходный XML / редактор"));
@@ -729,26 +729,26 @@ private:
         statusBar()->showMessage(QStringLiteral("Внешний уровень секции снят · сохраните книгу"), 4500);
     }
 
-    void splitSection() {
+    void splitContainer() {
         if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Разделение доступно в режиме книги"), 3000); return; }
         const int index = editor_->textCursor().blockNumber();
         const QByteArray old_xml = xml_.toUtf8();
         const QByteArray text = editor_->toPlainText().toUtf8();
         char *synced = fb2_rust_update(old_xml.constData(), text.constData());
-        if (!synced) { QMessageBox::warning(this, QStringLiteral("Разделить секцию"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
-        char *updated = fb2_rust_split_section(synced, static_cast<size_t>(index));
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Разделить контейнер"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *updated = fb2_rust_split_container(synced, static_cast<size_t>(index));
         fb2_rust_string_free(synced);
-        if (!updated) { statusBar()->showMessage(QStringLiteral("Поставьте курсор перед блоком, после которого в секции есть ещё содержимое"), 4500); return; }
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Операция доступна перед блоком с последующим содержимым секции, цитаты или эпиграфа; стихотворение делится по строфам"), 5000); return; }
         xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
         const QByteArray bytes = xml_.toUtf8();
         char *rendered = fb2_rust_render(bytes.constData());
-        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Разделить секцию"), QStringLiteral("Результат не удалось отобразить.")); return; }
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Разделить контейнер"), QStringLiteral("Результат не удалось отобразить.")); return; }
         loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
         fb2_rust_string_free(rendered);
         const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, index, editor_->document()->blockCount() - 1));
         editor_->setTextCursor(QTextCursor(block));
         dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
-        statusBar()->showMessage(QStringLiteral("Секция разделена перед текущим блоком · сохраните книгу"), 4500);
+        statusBar()->showMessage(QStringLiteral("Контейнер разделён перед текущим блоком · сохраните книгу"), 4500);
     }
 
     void makeEpigraph() {

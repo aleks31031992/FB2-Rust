@@ -1490,7 +1490,7 @@ pub unsafe extern "C" fn fb2_rust_unwrap_section(xml: *const std::ffi::c_char, b
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn fb2_rust_split_section(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+pub unsafe extern "C" fn fb2_rust_split_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
     let result = std::panic::catch_unwind(|| {
@@ -1499,30 +1499,33 @@ pub unsafe extern "C" fn fb2_rust_split_section(xml: *const std::ffi::c_char, bl
         let block = blocks.get(block_index)?;
         let doc = roxmltree::Document::parse(source).ok()?;
         let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
-        let section = node.ancestors().find(|n| n.has_tag_name((NS, "section")))?;
-        let child = node.ancestors().find(|n| n.parent() == Some(section))?;
+        let container = node.ancestors().find(|n| {
+            n.is_element() && matches!(n.tag_name().name(), "section" | "cite" | "epigraph" | "poem")
+        })?;
+        let child = node.ancestors().find(|n| n.parent() == Some(container))?;
         if child.has_tag_name((NS, "title")) { return None; }
-        let has_following_element = section.children()
+        let has_following_element = container.children()
             .skip_while(|sibling| *sibling != child)
             .skip(1)
             .any(|sibling| sibling.is_element());
         if !has_following_element { return None; }
-        let section_source = &source[section.range()];
-        let close_start = section.range().start + section_source.rfind("</")?;
+        let container_source = &source[container.range()];
+        let close_start = container.range().start + container_source.rfind("</")?;
         if child.range().end >= close_start { return None; }
         let trailing_content = source[child.range().end..close_start].to_owned();
-        let prefix = section.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
+        let tag = container.tag_name().name();
+        let prefix = container.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
             .map_or(String::new(), |prefix| format!("{prefix}:"));
-        let language = section.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
+        let language = container.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
             .map(|value| format!(" xml:lang=\"{}\"", value.replace('&', "&amp;").replace('"', "&quot;")))
             .unwrap_or_default();
-        let section_end = section.range().end;
+        let container_end = container.range().end;
         let child_end = child.range().end;
         drop(doc);
         let mut output = source[..child_end].to_owned();
-        output.push_str(&source[close_start..section_end]);
-        output.push_str(&format!("\n<{prefix}section{language}>{trailing_content}</{prefix}section>"));
-        output.push_str(&source[section_end..]);
+        output.push_str(&source[close_start..container_end]);
+        output.push_str(&format!("\n<{prefix}{tag}{language}>{trailing_content}</{prefix}{tag}>"));
+        output.push_str(&source[container_end..]);
         parse(&output).ok()?;
         CString::new(output).ok().map(CString::into_raw)
     });
