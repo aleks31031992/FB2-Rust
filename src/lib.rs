@@ -1270,6 +1270,57 @@ pub unsafe extern "C" fn fb2_rust_insert_text_author(xml: *const std::ffi::c_cha
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_decode_xml(data: *const u8, len: usize) -> *mut std::ffi::c_char {
+    use std::ffi::CString;
+    if data.is_null() || len == 0 { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let bytes = std::slice::from_raw_parts(data, len);
+        let header = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
+        let (xml, charset) = if header.trim_start_matches('\u{feff}').trim_start().starts_with("<?xml")
+            && header.split("?>").next().is_some_and(|s| s.contains("windows-1251") || s.contains("cp1251")) {
+            let (decoded, bad) = encoding_rs::WINDOWS_1251.decode_without_bom_handling(bytes);
+            if bad { return None; }
+            (decoded.into_owned(), "windows-1251")
+        } else {
+            (std::str::from_utf8(bytes).ok()?.trim_start_matches('\u{feff}').to_owned(), "UTF-8")
+        };
+        CString::new(serde_json::json!({"xml":xml,"charset":charset}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_encode_xml(xml: *const std::ffi::c_char, charset: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use base64::Engine;
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || charset.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let mut source = CStr::from_ptr(xml).to_str().ok()?.to_owned();
+        let charset = CStr::from_ptr(charset).to_str().ok()?;
+        if !charset.eq_ignore_ascii_case("UTF-8") && !charset.eq_ignore_ascii_case("windows-1251") && !charset.eq_ignore_ascii_case("cp1251") { return None; }
+        let canonical = if charset.eq_ignore_ascii_case("UTF-8") { "UTF-8" } else { "windows-1251" };
+        if source.trim_start_matches('\u{feff}').starts_with("<?xml") {
+            if let Some(end) = source.find("?>") {
+                let re = regex::Regex::new(r#"(?i)encoding\s*=\s*['\"]([^'\"]+)['\"]"#).ok()?;
+                if let Some(capture) = re.captures(&source[..end]) {
+                    let range = capture.get(1)?.range();
+                    if !source[range.clone()].eq_ignore_ascii_case(canonical) { source.replace_range(range, canonical); }
+                } else if canonical == "windows-1251" { source.insert_str(end, " encoding=\"windows-1251\""); }
+            }
+        } else if canonical == "windows-1251" { source.insert_str(0, "<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n"); }
+        let bytes = if canonical == "windows-1251" {
+            source = source.trim_start_matches('\u{feff}').to_owned();
+            let (encoded, _, bad) = encoding_rs::WINDOWS_1251.encode(&source);
+            if bad { return None; }
+            encoded.into_owned()
+        } else { source.as_bytes().to_vec() };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        CString::new(serde_json::json!({"xml":source,"data":encoded,"charset":canonical}).to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_unwrap_section(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

@@ -101,6 +101,8 @@ extern "C" char *fb2_rust_clone_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_insert_body(const char *xml);
 extern "C" char *fb2_rust_insert_text_author(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_unwrap_section(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_decode_xml(const unsigned char *data, size_t len);
+extern "C" char *fb2_rust_encode_xml(const char *xml, const char *charset);
 extern "C" char *fb2_rust_marker_count(const char *xml);
 extern "C" char *fb2_rust_replace_markers(const char *xml, const char *replacement);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -834,7 +836,13 @@ private:
         if (path.isEmpty()) return;
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Ошибка"), file.errorString()); return; }
-        xml_ = QString::fromUtf8(file.readAll());
+        const QByteArray file_data = file.readAll();
+        char *decoded = fb2_rust_decode_xml(reinterpret_cast<const unsigned char *>(file_data.constData()), static_cast<size_t>(file_data.size()));
+        if (!decoded) { QMessageBox::warning(this, QStringLiteral("Ошибка кодировки"), QStringLiteral("Поддерживаются FB2 в UTF-8 и Windows-1251.")); return; }
+        const auto decoded_info = QJsonDocument::fromJson(QByteArray(decoded)).object();
+        fb2_rust_string_free(decoded);
+        xml_ = decoded_info.value("xml").toString();
+        charset_ = decoded_info.value("charset").toString(QStringLiteral("UTF-8"));
         char *rendered = fb2_rust_render(xml_.toUtf8().constData());
         if (!rendered) { QMessageBox::warning(this, QStringLiteral("Ошибка FB2"), QStringLiteral("Не удалось прочитать структуру книги")); return; }
         editor_->setPlainText(QString::fromUtf8(rendered));
@@ -863,6 +871,7 @@ private:
             "<body><section><title><p>Новая книга</p></title><p/></section></body>\n"
             "</FictionBook>")
             .arg(QDate::currentDate().toString(Qt::ISODate), QUuid::createUuid().toString(QUuid::WithoutBraces));
+        charset_ = QStringLiteral("UTF-8");
         const QByteArray source = xml_.toUtf8();
         char *rendered = fb2_rust_render(source.constData());
         if (!rendered) { QMessageBox::warning(this, QStringLiteral("Новая книга"), QStringLiteral("Не удалось создать основу FB2.")); xml_.clear(); return; }
@@ -916,13 +925,27 @@ private:
             if (!updated) { QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), QStringLiteral("Структура этого фрагмента FB2 не поддерживает такие изменения. Файл не изменён.")); return; }
         }
         const QString updated_xml = QString::fromUtf8(updated);
+        const QByteArray updated_utf8 = updated_xml.toUtf8();
+        QByteArray charset_bytes = charset_.toUtf8();
+        char *encoded = fb2_rust_encode_xml(updated_utf8.constData(), charset_bytes.constData());
+        if (!encoded && charset_.compare(QStringLiteral("UTF-8"), Qt::CaseInsensitive) != 0
+            && QMessageBox::question(this, QStringLiteral("Кодировка"), QStringLiteral("В тексте есть символы вне %1. Перекодировать книгу в UTF-8?").arg(charset_), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes) {
+            charset_ = QStringLiteral("UTF-8");
+            charset_bytes = charset_.toUtf8();
+            encoded = fb2_rust_encode_xml(updated_utf8.constData(), charset_bytes.constData());
+        }
+        if (!encoded) { fb2_rust_string_free(updated); QMessageBox::warning(this, QStringLiteral("Ошибка кодировки"), QStringLiteral("Не удалось записать книгу в %1.").arg(charset_)); return; }
+        const auto encoded_info = QJsonDocument::fromJson(QByteArray(encoded)).object();
+        fb2_rust_string_free(encoded);
+        const QByteArray file_bytes = QByteArray::fromBase64(encoded_info.value("data").toString().toLatin1());
+        const QString normalized_xml = encoded_info.value("xml").toString();
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly)) { fb2_rust_string_free(updated); QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString()); return; }
-        file.write(updated);
+        file.write(file_bytes);
         fb2_rust_string_free(updated);
         if (!file.commit()) QMessageBox::warning(this, QStringLiteral("Ошибка сохранения"), file.errorString());
         else {
-            xml_ = updated_xml;
+            xml_ = normalized_xml;
             if (source_mode_) { loading_source_ = true; xml_editor_->setPlainText(xml_); loading_source_ = false; }
             dirty_ = false; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         }
@@ -1662,6 +1685,7 @@ private:
     QStackedWidget *editor_stack_ = nullptr;
     QString path_;
     QString xml_;
+    QString charset_ = QStringLiteral("UTF-8");
     QString lastFind_;
     QStringList find_history_;
     QStringList replace_history_;
