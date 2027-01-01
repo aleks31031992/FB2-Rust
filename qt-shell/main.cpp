@@ -302,6 +302,7 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Вставить изображение из файла…"), QKeySequence(), &MainWindow::insertImageFile);
+        add(insert_menu, QStringLiteral("Вставить таблицу 1 × 1"), QKeySequence(), &MainWindow::insertTable);
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Новая секция из абзаца"), QKeySequence(Qt::SHIFT | Qt::Key_Return), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
@@ -789,6 +790,7 @@ private:
     }
     void insertParagraph() { insertBlock("p"); }
     void insertEmptyLine() { insertBlock("empty-line"); }
+    void insertTable() { insertBlock("table"); }
 
     void insertBlock(const char *kind) {
         if (source_mode_) { statusBar()->showMessage(QStringLiteral("Переключитесь в режим редактора для добавления блока"), 3500); return; }
@@ -799,7 +801,7 @@ private:
         if (!synced) { QMessageBox::warning(this, QStringLiteral("Добавить блок"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
         char *updated = fb2_rust_insert_block(synced, static_cast<size_t>(index), kind);
         fb2_rust_string_free(synced);
-        if (!updated) { statusBar()->showMessage(QStringLiteral("В этом месте нельзя добавить абзац"), 3500); return; }
+        if (!updated) { statusBar()->showMessage(QStringLiteral("В этом месте нельзя добавить выбранный блок"), 3500); return; }
         xml_ = QString::fromUtf8(updated);
         fb2_rust_string_free(updated);
         const QByteArray bytes = xml_.toUtf8();

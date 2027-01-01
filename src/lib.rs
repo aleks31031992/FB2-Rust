@@ -1296,7 +1296,7 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
     let result = std::panic::catch_unwind(|| {
         let source = CStr::from_ptr(xml).to_str().ok()?;
         let kind = CStr::from_ptr(kind).to_str().ok()?;
-        if !matches!(kind, "p" | "empty-line") { return None; }
+        if !matches!(kind, "p" | "empty-line" | "table") { return None; }
         let blocks = parse(source).ok()?;
         let block = blocks.get(index)?;
         let doc = roxmltree::Document::parse(source).ok()?;
@@ -1307,7 +1307,12 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
         let prefix = section.lookup_prefix(NS).filter(|prefix| !prefix.is_empty())
             .map_or(String::new(), |prefix| format!("{prefix}:"));
         drop(doc);
-        let element = if kind == "p" { format!("<{prefix}p></{prefix}p>") } else { format!("<{prefix}empty-line/>") };
+        let element = match kind {
+            "p" => format!("<{prefix}p></{prefix}p>"),
+            "empty-line" => format!("<{prefix}empty-line/>"),
+            "table" => format!("<{prefix}table><{prefix}tr><{prefix}td><{prefix}p/></{prefix}td></{prefix}tr></{prefix}table>"),
+            _ => return None,
+        };
         let mut output = source.to_owned();
         output.insert_str(at, &format!("\n{element}"));
         parse(&output).ok()?;
