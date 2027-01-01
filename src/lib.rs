@@ -1562,6 +1562,41 @@ pub unsafe extern "C" fn fb2_rust_split_container(xml: *const std::ffi::c_char, 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_delete_section(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let section = node.ancestors().find(|n| n.has_tag_name((NS, "section")))?;
+        let parent = section.parent_element()?;
+        if parent.has_tag_name((NS, "body"))
+            && parent.children().filter(|child| child.has_tag_name((NS, "section"))).count() <= 1 { return None; }
+        let ids = std::iter::once(section).chain(section.descendants()).filter(|child| child.is_element())
+            .filter_map(|child| child.attribute("id")).collect::<Vec<_>>();
+        let section_range = section.range();
+        if !ids.is_empty() {
+            for other in doc.descendants().filter(|other| other.is_element()
+                && (other.range().start < section_range.start || other.range().end > section_range.end)) {
+                for attribute in other.attributes() {
+                    if ids.iter().any(|id| attribute.value() == format!("#{id}")) { return None; }
+                }
+            }
+        }
+        let range = section.range();
+        let mut output = source.to_owned();
+        output.replace_range(range, "");
+        drop(doc);
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_clone_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
