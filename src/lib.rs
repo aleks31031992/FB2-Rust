@@ -1270,6 +1270,71 @@ pub unsafe extern "C" fn fb2_rust_insert_text_author(xml: *const std::ffi::c_cha
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_unwrap_section(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let mut sections = node.ancestors().filter(|n| n.has_tag_name((NS, "section")));
+        let current = sections.next()?;
+        let outer = if current.children().any(|c| c.has_tag_name((NS, "section"))) { current } else { sections.next()? };
+        let children = outer.children().filter(|n| n.has_tag_name((NS, "section"))).collect::<Vec<_>>();
+        let first = *children.first()?;
+        let container = outer.parent_element()?;
+        if outer.namespaces().any(|ns| container.lookup_namespace_uri(ns.name()) != Some(ns.uri())) { return None; }
+        let mut edits = Vec::<(std::ops::Range<usize>, String)>::new();
+        let mut header = String::new();
+        for child in outer.children().filter(|c| c.is_element() && !c.has_tag_name((NS, "section"))) {
+            if !matches!(child.tag_name().name(), "title" | "annotation" | "epigraph" | "image")
+                || first.children().any(|n| n.is_element() && matches!(n.tag_name().name(), "title" | "annotation" | "epigraph" | "image")) { return None; }
+            header.push_str(&source[child.range()]);
+            edits.push((child.range(), String::new()));
+        }
+        if !header.is_empty() {
+            let at = first.first_child()?.range().start;
+            edits.push((at..at, header));
+        }
+        for (i, child) in children.iter().enumerate() {
+            let mut attrs = String::new();
+            for attr in outer.attributes() {
+                match (attr.namespace(), attr.name()) {
+                    (None, "id") if i != 0 => continue,
+                    (None, "id") if child.attribute("id").is_some() => return None,
+                    (None, "id") => {},
+                    (Some("http://www.w3.org/XML/1998/namespace"), "lang") => {
+                        if child.attribute(("http://www.w3.org/XML/1998/namespace", "lang")).is_some() { continue; }
+                    },
+                    _ => return None,
+                }
+                attrs.push(' ');
+                attrs.push_str(&source[attr.range()]);
+            }
+            if !attrs.is_empty() {
+                let raw = &source[child.range()];
+                let offset = raw.find(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))?;
+                let at = child.range().start + offset;
+                edits.push((at..at, attrs));
+            }
+        }
+        let open_end = outer.first_child()?.range().start;
+        let close_start = outer.last_child()?.range().end;
+        edits.push((outer.range().start..open_end, String::new()));
+        edits.push((close_start..outer.range().end, String::new()));
+        drop(doc);
+        edits.sort_by_key(|(range, _)| range.start);
+        let mut output = source.to_owned();
+        for (range, value) in edits.into_iter().rev() { output.replace_range(range, &value); }
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_clone_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
