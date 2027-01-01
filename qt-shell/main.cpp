@@ -2184,7 +2184,7 @@ private:
         const QByteArray marker_bytes = marker.toUtf8();
         char *result = fb2_rust_process_markers(synced, marker_bytes.constData(), remove_empty_before);
         fb2_rust_string_free(synced);
-        if (!result) { QMessageBox::warning(this, QStringLiteral("Маркеры"), QStringLiteral("Замена не выполнена: список мог измениться или маркеры уже совпадают.")); return; }
+        if (!result) { statusBar()->showMessage(QStringLiteral("Маркеры уже соответствуют выбранным параметрам"), 3500); return; }
         const auto changed = QJsonDocument::fromJson(QByteArray(result)).object();
         fb2_rust_string_free(result);
         xml_ = changed.value("xml").toString();
