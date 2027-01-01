@@ -298,6 +298,7 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
+        add(insert_menu, QStringLiteral("Новая секция из абзаца"), QKeySequence(Qt::SHIFT | Qt::Key_Return), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
         add(insert_menu, QStringLiteral("Эпиграф"), QKeySequence(Qt::CTRL | Qt::Key_N), &MainWindow::makeEpigraph);
         add(insert_menu, QStringLiteral("Преобразовать абзац в эпиграф"), QKeySequence(), &MainWindow::convertEpigraph);
