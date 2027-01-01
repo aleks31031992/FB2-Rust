@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileIconProvider>
+#include <QIcon>
 #include <QDir>
 #include <QFileDialog>
 #include <QInputDialog>
@@ -1782,25 +1783,35 @@ private:
         const QDir directory(path);
         const QFileInfoList entries = directory.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name);
-        QFileIconProvider icons;
         for (const QFileInfo &entry : entries) {
             if (entry.isDir()) {
-                auto *folder = menu->addMenu(icons.icon(entry), entry.fileName());
+                auto *folder = menu->addMenu(scriptEntryIcon(entry, true), entry.fileName());
                 addScriptsFromFolder(folder, entry.absoluteFilePath(), depth + 1);
             } else if (entry.isFile() && entry.suffix().compare(QStringLiteral("js"), Qt::CaseInsensitive) == 0) {
-                QAction *script = menu->addAction(icons.icon(entry), entry.completeBaseName());
+                QAction *script = menu->addAction(scriptEntryIcon(entry, false), entry.completeBaseName());
                 const QString file_path = entry.absoluteFilePath();
                 connect(script, &QAction::triggered, this, [this, file_path] { runScript(file_path); });
             }
         }
     }
+    QIcon scriptEntryIcon(const QFileInfo &entry, bool directory) const {
+        QFileIconProvider icons;
+        QStringList candidates;
+        if (directory) {
+            candidates << entry.absoluteFilePath() + QStringLiteral(".ico")
+                       << QDir(entry.absoluteFilePath()).filePath(QStringLiteral("folder.ico"));
+        } else {
+            candidates << QDir(entry.absolutePath()).filePath(entry.completeBaseName() + QStringLiteral(".ico"));
+        }
+        for (const QString &path : candidates) if (QFileInfo::exists(path)) return QIcon(path);
+        return icons.icon(entry);
+    }
     void rebuildScriptMenu() {
         script_menu_->clear();
-        QFileIconProvider icons;
         for (const QString &path : script_folders_) {
             const QFileInfo folder_info(path);
             const QString title = folder_info.fileName().isEmpty() ? path : folder_info.fileName();
-            auto *folder = script_menu_->addMenu(icons.icon(folder_info), title);
+            auto *folder = script_menu_->addMenu(scriptEntryIcon(folder_info, true), title);
             addScriptsFromFolder(folder, path);
         }
     }
