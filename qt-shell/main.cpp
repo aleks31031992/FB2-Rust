@@ -250,6 +250,25 @@ public:
         tree_->setHeaderLabel(QStringLiteral("Секции"));
         tree_->setMinimumWidth(240);
         tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(tree_, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+            QTreeWidgetItem *item = tree_->itemAt(point);
+            if (!item) return;
+            if (!item->isSelected()) {
+                tree_->clearSelection();
+                item->setSelected(true);
+            }
+            tree_->setCurrentItem(item);
+            QMenu context(this);
+            QAction *right = context.addAction(QStringLiteral("Сдвинуть вправо"));
+            connect(right, &QAction::triggered, this, [this] { moveSection(true); });
+            QAction *left = context.addAction(QStringLiteral("Сдвинуть влево"));
+            connect(left, &QAction::triggered, this, [this] { moveSection(false); });
+            context.addSeparator();
+            QAction *remove = context.addAction(QStringLiteral("Удалить секцию…"));
+            connect(remove, &QAction::triggered, this, &MainWindow::deleteSection);
+            context.exec(tree_->viewport()->mapToGlobal(point));
+        });
         auto *link_editor = new LinkTextEdit;
         visual_editor_ = link_editor;
         editor_ = link_editor;
