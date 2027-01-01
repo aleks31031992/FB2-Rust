@@ -108,6 +108,8 @@ jobs:
           $package = 'FB2-Rust-Qt-Windows-x64'
           New-Item -ItemType Directory -Force $package | Out-Null
           Copy-Item 'qt-shell/build/Release/*' $package -Recurse -Force
+          if (-not (Test-Path "$package\fb2-rust-qt.exe")) { throw 'Qt application executable was not packaged.' }
+          if (-not (Test-Path "$package\platforms\qwindows.dll")) { throw 'Qt Windows platform plugin was not packaged.' }
           Copy-Item 'README.md', 'Инструкция-0.9.txt' $package
           @'
           @echo off
