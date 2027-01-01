@@ -1652,7 +1652,7 @@ private:
             return;
         }
         ComPtr<ISpellCheckerFactory> factory;
-        HRESULT result = CoCreateInstance(CLSID_SpellCheckerFactory, nullptr, CLSCTX_INPROC_SERVER,
+        HRESULT result = CoCreateInstance(__uuidof(SpellCheckerFactory), nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(factory.GetAddressOf()));
         if (FAILED(result) || !factory) {
             QMessageBox::warning(this, QStringLiteral("Проверка орфографии"), QStringLiteral("Служба проверки орфографии Windows недоступна."));
