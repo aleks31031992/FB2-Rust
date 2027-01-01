@@ -19,6 +19,7 @@
 #include <QDialogButtonBox>
 #include <QDesktopServices>
 #include <QFormLayout>
+#include <QFrame>
 #include <QLineEdit>
 #include <QComboBox>
 #include <QCheckBox>
@@ -218,6 +219,36 @@ public:
         editor_stack_->addWidget(editor_);
         editor_stack_->addWidget(xml_editor_);
 
+        auto *description_panel = new QWidget;
+        auto *description_layout = new QHBoxLayout(description_panel);
+        description_layout->setContentsMargins(6, 4, 6, 4);
+        description_layout->setSpacing(10);
+        auto make_description_field = [description_panel](const QString &title, QPlainTextEdit **editor) {
+            auto *field = new QWidget(description_panel);
+            auto *layout = new QVBoxLayout(field);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setSpacing(3);
+            auto *heading = new QLabel(title, field);
+            auto *line = new QFrame(field);
+            line->setFrameShape(QFrame::HLine);
+            line->setFrameShadow(QFrame::Sunken);
+            *editor = new QPlainTextEdit(field);
+            (*editor)->setMinimumHeight(54);
+            layout->addWidget(heading);
+            layout->addWidget(line);
+            layout->addWidget(*editor);
+            return field;
+        };
+        description_layout->addWidget(make_description_field(QStringLiteral("Аннотация"), &annotation_editor_));
+        description_layout->addWidget(make_description_field(QStringLiteral("История"), &history_editor_));
+        auto *page_splitter = new QSplitter(Qt::Vertical);
+        page_splitter->addWidget(description_panel);
+        page_splitter->addWidget(editor_stack_);
+        page_splitter->setStretchFactor(0, 0);
+        page_splitter->setStretchFactor(1, 1);
+        page_splitter->setCollapsible(0, true);
+        page_splitter->setSizes({125, 635});
+
         auto *tree_panel = new QWidget;
         auto *tree_layout = new QVBoxLayout(tree_panel);
         tree_layout->setContentsMargins(0, 0, 0, 0);
@@ -232,8 +263,9 @@ public:
         connect(indent_button, &QPushButton::clicked, this, [this] { moveSection(true); });
         auto *splitter = new QSplitter;
         splitter->addWidget(tree_panel);
-        splitter->addWidget(editor_stack_);
+        splitter->addWidget(page_splitter);
         splitter->setStretchFactor(1, 1);
+        splitter->setSizes({250, 850});
         setCentralWidget(splitter);
         resize(1100, 760);
         setWindowTitle(QStringLiteral("FB2 Rust — Qt 6"));
@@ -386,10 +418,6 @@ public:
         book_info->setWordWrap(true);
         book_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
         tabs->addTab(book_info, QStringLiteral("Книга"));
-        annotation_editor_ = new QPlainTextEdit(tabs);
-        history_editor_ = new QPlainTextEdit(tabs);
-        tabs->addTab(annotation_editor_, QStringLiteral("Аннотация"));
-        tabs->addTab(history_editor_, QStringLiteral("История"));
         connect(annotation_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         connect(history_editor_, &QPlainTextEdit::textChanged, this, [this] { if (!loading_fields_) dirty_ = true; });
         property_tabs_ = tabs;
@@ -425,7 +453,9 @@ public:
         tabs->addTab(table_page_, QStringLiteral("Таблица"));
         connect(table_editor_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) { tableCellChanged(item); });
         dock->setWidget(tabs);
-        addDockWidget(Qt::RightDockWidgetArea, dock);
+        dock->setAllowedAreas(Qt::TopDockWidgetArea | Qt::RightDockWidgetArea);
+        dock->setMaximumHeight(190);
+        addDockWidget(Qt::TopDockWidgetArea, dock);
         statusBar()->showMessage(QStringLiteral("Готово"));
         connect(editor_, &QTextEdit::cursorPositionChanged, this, [this] {
             const auto cursor = editor_->textCursor();
