@@ -79,6 +79,7 @@ extern "C" char *fb2_rust_attachment_list(const char *xml);
 extern "C" char *fb2_rust_attachment_edit(const char *xml, size_t index, const char *new_id);
 extern "C" char *fb2_rust_set_image(const char *xml, size_t block_index, const char *id);
 extern "C" char *fb2_rust_embed_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
+extern "C" char *fb2_rust_insert_image(const char *xml, size_t block_index, const char *id, const char *content_type, const char *encoded_data);
 extern "C" char *fb2_rust_table_data(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_table_set_cell(const char *xml, size_t block_index, size_t row, size_t cell, const char *text);
 extern "C" char *fb2_rust_table_action(const char *xml, size_t block_index, size_t row, size_t cell, const char *action);
@@ -300,6 +301,7 @@ public:
         script_menu_ = menuBar()->addMenu(QStringLiteral("Скрипты"));
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
+        add(insert_menu, QStringLiteral("Вставить изображение из файла…"), QKeySequence(), &MainWindow::insertImageFile);
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Новая секция из абзаца"), QKeySequence(Qt::SHIFT | Qt::Key_Return), &MainWindow::makeSection);
         add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
@@ -1393,6 +1395,36 @@ private:
         rebuildTree();
         refreshBlockInfo();
         statusBar()->showMessage(QStringLiteral("Изображение встроено · сохраните книгу"), 3500);
+    }
+    void insertImageFile() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Вставка рисунка доступна в режиме книги"), 3000); return; }
+        const int block = editor_->textCursor().blockNumber();
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Вставить изображение"), QString(),
+            QStringLiteral("Изображения (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg);;Все файлы (*.*)"));
+        if (path.isEmpty()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) { QMessageBox::warning(this, QStringLiteral("Изображение"), file.errorString()); return; }
+        if (file.size() > 64 * 1024 * 1024) { QMessageBox::warning(this, QStringLiteral("Изображение"), QStringLiteral("Размер файла превышает 64 МБ.")); return; }
+        const QByteArray encoded_data = file.readAll().toBase64();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Изображение"), QStringLiteral("Не удалось синхронизировать текущую книгу.")); return; }
+        const QByteArray id = QStringLiteral("img_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-'))).toUtf8();
+        const QByteArray content_type = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent).name().toUtf8();
+        char *updated = fb2_rust_insert_image(synced, static_cast<size_t>(block), id.constData(), content_type.constData(), encoded_data.constData());
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Поставьте курсор на абзац внутри секции"), 3500); return; }
+        xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Изображение"), QStringLiteral("Вставленное изображение не удалось отобразить.")); return; }
+        loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock target = editor_->document()->findBlockByLineNumber(qBound(0, block + 1, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(target));
+        dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Изображение добавлено во вложения и вставлено в текст · сохраните книгу"), 4500);
     }
     void chooseImageAttachment() {
         const int block = editor_->textCursor().blockNumber();

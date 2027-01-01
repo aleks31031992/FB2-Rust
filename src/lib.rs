@@ -1250,6 +1250,46 @@ pub unsafe extern "C" fn fb2_rust_insert_annotation(xml: *const std::ffi::c_char
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_image(xml: *const std::ffi::c_char, block_index: usize, id: *const std::ffi::c_char, content_type: *const std::ffi::c_char, encoded_data: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() || id.is_null() || content_type.is_null() || encoded_data.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let id = CStr::from_ptr(id).to_str().ok()?;
+        let content_type = CStr::from_ptr(content_type).to_str().ok()?;
+        let encoded_data = CStr::from_ptr(encoded_data).to_str().ok()?;
+        if !regex::Regex::new(r"^[\p{L}_][\p{L}\p{M}\d_.-]*$").ok()?.is_match(id)
+            || encoded_data.is_empty() || !encoded_data.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) { return None; }
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        if doc.descendants().any(|n| n.attribute("id") == Some(id)) { return None; }
+        if doc.descendants().any(|n| n.attribute("id") == Some(id)) { return None; }
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let section = node.ancestors().find(|n| n.has_tag_name((NS, "section")))?;
+        let child = node.ancestors().find(|n| n.parent() == Some(section))?;
+        let at = child.range().end;
+        let root_close = root.range().start + source[root.range()].rfind("</")?;
+        let content_type = content_type.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let id = id.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+        let ns_prefix = root.lookup_prefix("http://www.w3.org/1999/xlink").filter(|p| !p.is_empty());
+        let link_prefix = ns_prefix.map(str::to_owned).unwrap_or_else(|| "xlink".to_owned());
+        let add_namespace = ns_prefix.is_none();
+        let raw_root = &source[root.range()];
+        let root_start = root.range().start + raw_root.find('>')?;
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(root_close, &format!("<binary id=\"{id}\" content-type=\"{content_type}\">{encoded_data}</binary>"));
+        output.insert_str(at, &format!("\n<{link_prefix}:image {link_prefix}:href=\"#{id}\"/>"));
+        if add_namespace { output.insert_str(root_start, &format!(" xmlns:{link_prefix}=\"http://www.w3.org/1999/xlink\"")); }
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, index: usize, kind: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || kind.is_null() { return std::ptr::null_mut(); }
