@@ -1826,6 +1826,18 @@ private:
         }
         const QString message = result.value("message").toString();
         if (message.startsWith(QStringLiteral("@review:"))) {
+            if (source_mode_) {
+                QMessageBox::information(this, QStringLiteral("Интерактивная обработка"), QStringLiteral("Переключитесь в режим книги, чтобы запустить этот инструмент."));
+                return;
+            }
+            if (source != xml_) {
+                xml_ = source;
+                dirty_ = true;
+                rebuildTree();
+                refreshBlockInfo();
+                updateBookInfo();
+                refreshDescriptionFields();
+            }
             const auto request = QJsonDocument::fromJson(message.mid(8).toUtf8()).object();
             if (request.contains(QStringLiteral("marker"))) {
                 processMarkers();
