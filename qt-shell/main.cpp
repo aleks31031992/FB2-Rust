@@ -73,6 +73,7 @@ extern "C" char *fb2_rust_render(const char *xml);
 extern "C" char *fb2_rust_validate(const char *xml);
 extern "C" char *fb2_rust_outline(const char *xml);
 extern "C" char *fb2_rust_block_info(const char *xml);
+extern "C" char *fb2_rust_document_stats(const char *xml);
 extern "C" char *fb2_rust_image_data(const char *xml, const char *reference);
 extern "C" char *fb2_rust_image_list(const char *xml);
 extern "C" char *fb2_rust_attachment_list(const char *xml);
@@ -318,6 +319,7 @@ public:
         add(service_menu, QStringLiteral("Встроить изображение из файла…"), QKeySequence(), &MainWindow::embedImageFile);
         add(service_menu, QStringLiteral("Вложения и ссылки…"), QKeySequence(), &MainWindow::manageAttachments);
         add(service_menu, QStringLiteral("Работа с маркерами…"), QKeySequence(), &MainWindow::processMarkers);
+        add(service_menu, QStringLiteral("Статистика текста…"), QKeySequence(), &MainWindow::showTextStats);
         add(service_menu, QStringLiteral("Проверить FB2"), QKeySequence(Qt::Key_F8), &MainWindow::validateBook);
         add(service_menu, QStringLiteral("Папки скриптов…"), QKeySequence(), &MainWindow::manageScriptFolders);
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));
@@ -1530,6 +1532,33 @@ private:
             QMessageBox::warning(this, QStringLiteral("Проверка FB2"), details.isEmpty()
                 ? QStringLiteral("Документ не прошёл проверку схемы FB2.") : details);
         }
+    }
+    void showTextStats() {
+        if (xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Сначала откройте книгу"), 3000); return; }
+        QString source;
+        if (source_mode_) source = xml_editor_->toPlainText();
+        else {
+            const QByteArray old_xml = xml_.toUtf8();
+            const QByteArray text = editor_->toPlainText().toUtf8();
+            char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+            if (!synced) { QMessageBox::warning(this, QStringLiteral("Статистика текста"), QStringLiteral("Не удалось синхронизировать текущий текст с FB2.")); return; }
+            source = QString::fromUtf8(synced);
+            fb2_rust_string_free(synced);
+        }
+        const QByteArray bytes = source.toUtf8();
+        char *raw = fb2_rust_document_stats(bytes.constData());
+        if (!raw) { QMessageBox::warning(this, QStringLiteral("Статистика текста"), QStringLiteral("Не удалось посчитать статистику этой книги.")); return; }
+        const auto stats = QJsonDocument::fromJson(QByteArray(raw)).object();
+        fb2_rust_string_free(raw);
+        QMessageBox::information(this, QStringLiteral("Статистика текста"),
+            QStringLiteral("Слова: %1\nЗнаки с пробелами: %2\nЗнаки без пробелов: %3\n\nАбзацы: %4\nСекции: %5\nТаблицы: %6\nРисунки: %7")
+                .arg(stats.value("words").toInt())
+                .arg(stats.value("characters").toInt())
+                .arg(stats.value("characters_without_spaces").toInt())
+                .arg(stats.value("paragraphs").toInt())
+                .arg(stats.value("sections").toInt())
+                .arg(stats.value("tables").toInt())
+                .arg(stats.value("images").toInt()));
     }
     void saveScriptFolders() {
         QSettings settings(QStringLiteral("FB2Rust"), QStringLiteral("FB2RustQt"));

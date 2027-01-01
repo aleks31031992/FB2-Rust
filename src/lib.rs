@@ -575,6 +575,40 @@ pub unsafe extern "C" fn fb2_rust_block_info(xml: *const std::ffi::c_char) -> *m
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_document_stats(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let mut text = String::new();
+        for block in &blocks {
+            if let Some(table) = &block.table {
+                for row in &table.rows { for cell in &row.cells { text.push_str(&cell.text); text.push(' '); } }
+            } else {
+                text.push_str(&block.rich.text);
+                text.push(' ');
+            }
+        }
+        let word_count = regex::Regex::new(r"[\p{L}\p{N}]+(?:['’ʼ-][\p{L}\p{N}]+)*")
+            .ok()?.find_iter(&text).count();
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let count = |tag: &str| doc.descendants().filter(|node| node.has_tag_name((NS, tag))).count();
+        let stats = serde_json::json!({
+            "words": word_count,
+            "characters": text.chars().count(),
+            "characters_without_spaces": text.chars().filter(|ch| !ch.is_whitespace()).count(),
+            "paragraphs": count("p"),
+            "sections": count("section"),
+            "tables": count("table"),
+            "images": count("image")
+        });
+        CString::new(stats.to_string()).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_image_data(xml: *const std::ffi::c_char, reference: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() || reference.is_null() { return std::ptr::null_mut(); }
