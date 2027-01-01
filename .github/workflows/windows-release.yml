@@ -122,8 +122,19 @@ jobs:
           choco install innosetup --yes --no-progress
           $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $compiler)) { throw "Inno Setup compiler not found: $compiler" }
-          & $compiler '/Qp' 'installer/FB2-Rust-Qt.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler '/Qp' 'installer/FB2-Rust-Qt.iss' 2>&1 | Tee-Object installer-build.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content installer-build.log | ForEach-Object { Write-Host "::error::$_" }
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload installer build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-build-log
+          path: installer-build.log
+          if-no-files-found: ignore
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
