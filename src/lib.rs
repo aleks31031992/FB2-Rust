@@ -1225,6 +1225,51 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_body(xml: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let root = doc.root_element();
+        let bodies = root.children().filter(|n| n.has_tag_name((NS, "body"))).collect::<Vec<_>>();
+        let at = bodies.last()?.range().end;
+        let prefix = root.lookup_prefix(NS).filter(|p| !p.is_empty()).map_or(String::new(), |p| format!("{p}:"));
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("\n<{prefix}body><{prefix}title><{prefix}p/></{prefix}title><{prefix}section><{prefix}p/></{prefix}section></{prefix}body>"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fb2_rust_insert_text_author(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let parent = node.ancestors().find(|n| matches!(n.tag_name().name(), "cite" | "poem" | "epigraph"))?;
+        if parent.children().filter(|n| n.is_element() && !n.has_tag_name((NS, "date"))).last()
+            .is_some_and(|n| n.has_tag_name((NS, "text-author"))) { return None; }
+        let at = parent.children().find(|n| n.has_tag_name((NS, "date"))).map(|n| n.range().start)
+            .or_else(|| parent.last_child().map(|n| n.range().end))?;
+        let prefix = parent.lookup_prefix(NS).filter(|p| !p.is_empty()).map_or(String::new(), |p| format!("{p}:"));
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("<{prefix}text-author/>"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_clone_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }

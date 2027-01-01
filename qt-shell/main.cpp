@@ -98,6 +98,8 @@ extern "C" char *fb2_rust_insert_block(const char *xml, size_t index, const char
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_merge_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_clone_container(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_insert_body(const char *xml);
+extern "C" char *fb2_rust_insert_text_author(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_marker_count(const char *xml);
 extern "C" char *fb2_rust_replace_markers(const char *xml, const char *replacement);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -294,6 +296,7 @@ public:
         connect(script_menu_, &QMenu::aboutToShow, this, [this] { rebuildScriptMenu(); });
         QMenu *insert_menu = menuBar()->addMenu(QStringLiteral("Добавить"));
         add(insert_menu, QStringLiteral("Создать секцию из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_T), &MainWindow::makeSection);
+        add(insert_menu, QStringLiteral("Добавить тело книги"), QKeySequence(), &MainWindow::insertBody);
         add(insert_menu, QStringLiteral("Эпиграф"), QKeySequence(Qt::CTRL | Qt::Key_N), &MainWindow::makeEpigraph);
         add(insert_menu, QStringLiteral("Преобразовать абзац в эпиграф"), QKeySequence(), &MainWindow::convertEpigraph);
         add(insert_menu, QStringLiteral("Стихи из абзаца"), QKeySequence(Qt::CTRL | Qt::Key_P), &MainWindow::makePoem);
@@ -303,6 +306,7 @@ public:
         add(insert_menu, QStringLiteral("Цитата"), QKeySequence(Qt::ALT | Qt::Key_C), &MainWindow::makeQuote);
         add(insert_menu, QStringLiteral("Подзаголовок"), QKeySequence(Qt::ALT | Qt::Key_S), &MainWindow::makeSubtitle);
         add(insert_menu, QStringLiteral("Автор"), QKeySequence(Qt::ALT | Qt::Key_A), &MainWindow::makeAuthor);
+        add(insert_menu, QStringLiteral("Добавить блок автора"), QKeySequence(), &MainWindow::addTextAuthor);
         add(insert_menu, QStringLiteral("Обычный абзац"), QKeySequence(Qt::ALT | Qt::Key_N), &MainWindow::makeParagraph);
         auto *dock = new QDockWidget(QStringLiteral("Свойства"), this);
         auto *tabs = new QTabWidget(dock);
@@ -631,6 +635,48 @@ private:
         dirty_ = true;
         rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         statusBar()->showMessage(QStringLiteral("Пустая копия контейнера добавлена после исходного · сохраните книгу"), 4500);
+    }
+
+    void insertBody() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Добавление тела доступно в режиме книги"), 3000); return; }
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Добавить тело"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *updated = fb2_rust_insert_body(synced);
+        fb2_rust_string_free(synced);
+        if (!updated) { QMessageBox::warning(this, QStringLiteral("Добавить тело"), QStringLiteral("Не удалось добавить тело книги.")); return; }
+        xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Добавить тело"), QStringLiteral("Новое тело не удалось отобразить.")); return; }
+        loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        editor_->moveCursor(QTextCursor::End);
+        dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Добавлено тело с заголовком и пустой секцией · сохраните книгу"), 4500);
+    }
+
+    void addTextAuthor() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Добавление автора доступно в режиме книги"), 3000); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Добавить автора"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *updated = fb2_rust_insert_text_author(synced, static_cast<size_t>(index));
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("Поставьте курсор в цитату, эпиграф или стихотворение; пустой блок автора уже добавлен либо не поддерживается"), 4500); return; }
+        xml_ = QString::fromUtf8(updated); fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Добавить автора"), QStringLiteral("Блок автора не удалось отобразить.")); return; }
+        loading_source_ = true; editor_->setPlainText(QString::fromUtf8(rendered)); loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, index + 1, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(block));
+        dirty_ = true; rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Добавлен пустой блок автора · сохраните книгу"), 4000);
     }
 
     void makeEpigraph() {
