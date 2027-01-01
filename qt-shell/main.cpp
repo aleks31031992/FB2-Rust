@@ -97,6 +97,7 @@ extern "C" char *fb2_rust_insert_annotation(const char *xml, size_t index);
 extern "C" char *fb2_rust_insert_block(const char *xml, size_t index, const char *kind);
 extern "C" char *fb2_rust_move_section(const char *xml, size_t block_index, bool inward);
 extern "C" char *fb2_rust_merge_container(const char *xml, size_t block_index);
+extern "C" char *fb2_rust_clone_container(const char *xml, size_t block_index);
 extern "C" char *fb2_rust_marker_count(const char *xml);
 extern "C" char *fb2_rust_replace_markers(const char *xml, const char *replacement);
 extern "C" char *fb2_rust_update(const char *xml, const char *text);
@@ -225,6 +226,7 @@ public:
         add(edit_menu, QStringLiteral("Заменить…"), QKeySequence::Replace, &MainWindow::replaceText);
         add(edit_menu, QStringLiteral("Перейти к ссылке или сноске"), QKeySequence(Qt::CTRL | Qt::Key_Backspace), &MainWindow::gotoLinkTarget);
         add(edit_menu, QStringLiteral("Склеить со следующим блоком"), QKeySequence(Qt::ALT | Qt::Key_Delete), &MainWindow::mergeContainer);
+        add(edit_menu, QStringLiteral("Клонировать секцию или блок"), QKeySequence(), &MainWindow::cloneContainer);
         QMenu *view_menu = menuBar()->addMenu(QStringLiteral("Вид"));
         QAction *source_action = view_menu->addAction(QStringLiteral("Исходный XML / редактор"));
         source_action->setShortcut(QKeySequence(Qt::Key_F6));
@@ -603,6 +605,32 @@ private:
         dirty_ = true;
         rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
         statusBar()->showMessage(QStringLiteral("Соседние блоки склеены · сохраните книгу"), 4000);
+    }
+
+    void cloneContainer() {
+        if (source_mode_ || xml_.isEmpty()) { statusBar()->showMessage(QStringLiteral("Клонирование доступно в режиме книги"), 3000); return; }
+        const int index = editor_->textCursor().blockNumber();
+        const QByteArray old_xml = xml_.toUtf8();
+        const QByteArray text = editor_->toPlainText().toUtf8();
+        char *synced = fb2_rust_update(old_xml.constData(), text.constData());
+        if (!synced) { QMessageBox::warning(this, QStringLiteral("Клонирование"), QStringLiteral("Сначала исправьте неподдерживаемое изменение в книге.")); return; }
+        char *updated = fb2_rust_clone_container(synced, static_cast<size_t>(index));
+        fb2_rust_string_free(synced);
+        if (!updated) { statusBar()->showMessage(QStringLiteral("На этой строке нет клонируемого блока"), 3500); return; }
+        xml_ = QString::fromUtf8(updated);
+        fb2_rust_string_free(updated);
+        const QByteArray bytes = xml_.toUtf8();
+        char *rendered = fb2_rust_render(bytes.constData());
+        if (!rendered) { QMessageBox::critical(this, QStringLiteral("Клонирование"), QStringLiteral("Результат не удалось отобразить.")); return; }
+        loading_source_ = true;
+        editor_->setPlainText(QString::fromUtf8(rendered));
+        loading_source_ = false;
+        fb2_rust_string_free(rendered);
+        const QTextBlock block = editor_->document()->findBlockByLineNumber(qBound(0, index, editor_->document()->blockCount() - 1));
+        editor_->setTextCursor(QTextCursor(block));
+        dirty_ = true;
+        rebuildTree(); refreshBlockInfo(); updateBookInfo(); refreshDescriptionFields();
+        statusBar()->showMessage(QStringLiteral("Пустая копия контейнера добавлена после исходного · сохраните книгу"), 4500);
     }
 
     void makeEpigraph() {

@@ -1225,6 +1225,38 @@ pub unsafe extern "C" fn fb2_rust_insert_block(xml: *const std::ffi::c_char, ind
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn fb2_rust_clone_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    if xml.is_null() { return std::ptr::null_mut(); }
+    let result = std::panic::catch_unwind(|| {
+        let source = CStr::from_ptr(xml).to_str().ok()?;
+        let blocks = parse(source).ok()?;
+        let block = blocks.get(block_index)?;
+        let doc = roxmltree::Document::parse(source).ok()?;
+        let node = doc.descendants().find(|n| n.is_element() && n.range() == block.range)?;
+        let container = node.ancestors().find(|n| matches!(n.tag_name().name(), "section" | "poem" | "stanza" | "cite" | "epigraph"))?;
+        let tag = container.tag_name().name();
+        let qname = source[container.range().start + 1..].split(|c: char| c.is_whitespace() || c == '>' || c == '/').next()?;
+        let prefix = qname.strip_suffix(tag)?;
+        let content = match tag {
+            "section" => format!("<{prefix}title><{prefix}p/></{prefix}title><{prefix}p/>"),
+            "poem" => format!("<{prefix}title><{prefix}p/></{prefix}title><{prefix}stanza><{prefix}v/></{prefix}stanza>"),
+            "stanza" => format!("<{prefix}v/>"),
+            _ => format!("<{prefix}p/>"),
+        };
+        let language = container.attribute_node(("http://www.w3.org/XML/1998/namespace", "lang"))
+            .map_or(String::new(), |attr| format!(" {}", &source[attr.range()]));
+        let at = container.range().end;
+        drop(doc);
+        let mut output = source.to_owned();
+        output.insert_str(at, &format!("\n<{qname}{language}>{content}</{qname}>"));
+        parse(&output).ok()?;
+        CString::new(output).ok().map(CString::into_raw)
+    });
+    result.ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn fb2_rust_merge_container(xml: *const std::ffi::c_char, block_index: usize) -> *mut std::ffi::c_char {
     use std::ffi::{CStr, CString};
     if xml.is_null() { return std::ptr::null_mut(); }
